@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>chibi-tts-web</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.7 system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; }
+  textarea { width: 100%; box-sizing: border-box; font: inherit; }
+</style>
+<h1>chibi-tts-web</h1>
+<textarea id="text" rows="5" aria-label="文章">今日は朝から晴れているので、散歩に行きます。帰りにパンを買って、家でゆっくり食べるつもりです。</textarea>
+<p>
+  <label>声 <select id="voice"></select></label>
+  <label><input id="slow" type="checkbox"> 1秒に30文字ずつ届いたことにする</label>
+</p>
+<p>
+  <button id="speak" disabled>読み上げる</button>
+  <button id="stop" disabled>止める</button>
+</p>
+<p id="status" role="status">モデルを読み込んでいます…</p>
+<script type="module">
+  import { ChibiTTS } from "../js/browser.js";
+  const $ = (id) => document.getElementById(id);
+
+  const letters = async function* (text) {
+    for (const c of text) {
+      await new Promise((resolve) => setTimeout(resolve, 1000 / 30));
+      yield c;
+    }
+  };
+
+  let context;
+  const speak = async (tts) => {
+    // 音を出せるのは、ボタンを押したあとに作った AudioContext だけ
+    const mine = context = new AudioContext();
+    $("speak").disabled = true;
+    $("stop").disabled = false;
+    const start = performance.now();
+    let first, end = 0, last;
+    try {
+      const text = $("text").value;
+      const options = { voice: $("voice").value, markdown: true };
+      for await (const speech of tts.stream($("slow").checked ? letters(text) : text, options)) {
+        if (mine.state === "closed") break;
+        first ??= performance.now() - start;
+        const buffer = mine.createBuffer(1, speech.samples.length, speech.sampleRate);
+        buffer.copyToChannel(speech.samples, 0);
+        last = new AudioBufferSourceNode(mine, { buffer });
+        last.connect(mine.destination);
+        end = Math.max(end, mine.currentTime);
+        last.start(end);
+        end += speech.duration;
+        $("status").textContent = `最初の音まで ${first.toFixed(0)} ms`;
+      }
+      if (!last) $("status").textContent = "読むところがありません。";
+    } catch (error) {
+      $("status").textContent = `合成できませんでした: ${error.message}`;
+    }
+    const done = () => {
+      if (mine.state !== "closed") mine.close();
+      if (mine !== context) return;
+      $("speak").disabled = false;
+      $("stop").disabled = true;
+    };
+    if (last && mine.state !== "closed") last.onended = done; else done();
+  };
+
+  try {
+    const models = new URLSearchParams(location.search).get("models") ?? undefined;
+    const tts = await ChibiTTS.load({ models });
+    $("voice").append(...tts.voices.map((name) => new Option(name)));
+    $("speak").onclick = () => speak(tts);
+    $("stop").onclick = () => {
+      context.close();
+      $("speak").disabled = false;
+      $("stop").disabled = true;
+    };
+    $("speak").disabled = false;
+    $("status").textContent = "準備ができました。";
+  } catch (error) {
+    $("status").textContent = `読み込めませんでした: ${error.message}`;
+  }
+</script>
+</html>

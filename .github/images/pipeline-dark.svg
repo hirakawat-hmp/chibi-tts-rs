@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 300" fill="none" role="img" aria-label="文章を読みのモデルがカナとアクセントに変え、声のモデルが音声にする" font-family="'Hiragino Sans','Yu Gothic','Noto Sans JP','Noto Sans CJK JP',sans-serif">
+<path d="M0 1H340" stroke="#f0f0f0" stroke-width="2"/>
+<text x="0" y="44" font-size="24" fill="#f0f0f0" font-weight="700">文章</text>
+<text x="0" y="76" font-size="19" fill="#a6a6a6">文に分ける</text>
+<path d="M400 1H830" stroke="#f0f0f0" stroke-width="2"/>
+<text x="400" y="44" font-size="24" fill="#f0f0f0" font-weight="700">読みとアクセント</text>
+<text x="400" y="76" font-size="19" fill="#a6a6a6">chibi-yomi または LexiBit-Yomi</text>
+<path d="M890 1H1280" stroke="#f0f0f0" stroke-width="2"/>
+<text x="890" y="44" font-size="24" fill="#f0f0f0" font-weight="700">音声</text>
+<text x="890" y="76" font-size="19" fill="#a6a6a6">chibi-tts(yamato、mio)</text>
+<text x="0" y="192" font-size="27" fill="#f0f0f0">今日は雨が降っています。</text>
+<path d="M402 150H454V172H508" stroke="#ff6b52" stroke-width="3"/>
+<text x="427" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">キョ</text>
+<text x="468.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">ー</text>
+<text x="497.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">ワ</text>
+<path d="M530 150H557V172H611" stroke="#ff6b52" stroke-width="3"/>
+<text x="542.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">ア</text>
+<text x="571.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">メ</text>
+<text x="600.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">ガ</text>
+<path d="M633 150H660V172H801" stroke="#ff6b52" stroke-width="3"/>
+<text x="645.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">フ</text>
+<text x="674.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">ッ</text>
+<text x="703.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">テ</text>
+<text x="732.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">イ</text>
+<text x="761.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">マ</text>
+<text x="790.5" y="206" font-size="26" fill="#f0f0f0" text-anchor="middle">ス</text>
+<path d="M894.5 185.0V187.0M903.5 185.0V187.0M912.5 185.0V187.0M921.5 183.3V188.7M930.5 167.8V204.2M939.5 152.4V219.6M948.5 151.3V220.7M957.5 151.9V220.1M966.5 154.1V217.9M975.5 140.0V232.0M984.5 148.5V223.5M993.5 154.8V217.2M1002.5 161.9V210.1M1011.5 162.4V209.6M1020.5 153.3V218.7M1029.5 154.8V217.2M1038.5 178.0V194.0M1047.5 169.1V202.9M1056.5 169.3V202.7M1065.5 166.6V205.4M1074.5 147.1V224.9M1083.5 165.4V206.6M1092.5 184.3V187.7M1101.5 176.6V195.4M1110.5 175.2V196.8M1119.5 185.0V187.0M1128.5 185.0V187.0M1137.5 175.1V196.9M1146.5 175.2V196.8M1155.5 176.9V195.1M1164.5 179.3V192.7M1173.5 180.9V191.1M1182.5 177.8V194.2M1191.5 177.2V194.8M1200.5 178.8V193.2M1209.5 181.6V190.4M1218.5 183.8V188.2M1227.5 184.9V187.1M1236.5 185.0V187.0M1245.5 185.0V187.0M1254.5 185.0V187.0M1263.5 185.0V187.0M1272.5 185.0V187.0" stroke="#f0f0f0" stroke-width="4.5" stroke-linecap="round"/>
+<path d="M358 176l10 10l-10 10" stroke="#a6a6a6" stroke-width="3"/>
+<path d="M848 176l10 10l-10 10" stroke="#a6a6a6" stroke-width="3"/>
+<text x="400" y="270" font-size="19" fill="#a6a6a6">赤い線は声の高さ。下がるところがアクセント</text>
+<text x="890" y="270" font-size="19" fill="#a6a6a6">24 kHz</text>
+</svg>
