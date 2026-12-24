@@ -1,0 +1,104 @@
+name: Release
+
+# For a tag such as v0.1.0: tests on every platform, builds, and publishes a GitHub release. Run by hand, it stops
+# before publishing, to test every platform or to try the builds before a tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare the versions with the tag
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          package=$(jq -r .version web/package.json)
+          echo "crate $crate, npm package $package, $GITHUB_REF_TYPE $GITHUB_REF_NAME"
+          [ "$crate" = "$package" ]
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "v$crate" ]
+
+  test:
+    needs: version
+    uses: ./.github/workflows/test.yml
+    with:
+      all: true
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: test
+    strategy:
+      matrix:
+        include:
+          # The oldest Linux there is a runner for, so that the commands start on older systems too.
+          - { target: linux-x86_64, os: ubuntu-22.04 }
+          - { target: linux-arm64, os: ubuntu-22.04-arm }
+          - { target: macos-arm64, os: macos-latest }
+          - { target: macos-x86_64, os: macos-15-intel }
+          - { target: windows-x86_64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - run: cargo build --release --locked
+      - name: Pack
+        run: |
+          name=chibi-tts-rs-${{ matrix.target }}
+          mkdir -p "$name/scripts"
+          for command in chibi-tts-rs chibi-tts-stream; do
+            cp target/release/$command "$name/" 2>/dev/null || cp target/release/$command.exe "$name/"
+          done
+          cp README.md LICENSE NOTICE "$name/"
+          cp scripts/fetch-models.sh "$name/scripts/"
+          cargo about generate --locked --fail -o "$name/THIRD_PARTY_LICENSES.html" about.hbs
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$name.zip" "$name"; else tar czf "$name.tar.gz" "$name"; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            chibi-tts-rs-*.tar.gz
+            chibi-tts-rs-*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          pattern: release-*
+          merge-multiple: true
+      # What test.yml built and tested.
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          name: npm package
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar xzOf out/chibi-tts-rs-linux-x86_64.tar.gz chibi-tts-rs-linux-x86_64/THIRD_PARTY_LICENSES.html > out/THIRD_PARTY_LICENSES.html
+          (cd out && sha256sum * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" out/* --verify-tag --generate-notes
