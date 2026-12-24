@@ -105,7 +105,7 @@ jobs:
       - run: npm test
       - run: npm install --no-save --no-package-lock playwright@1.63.0
       - run: npx playwright install --with-deps chromium firefox webkit
-      - run: node scripts/browser-test.mjs chromium firefox webkit
+      - run: node scripts/browser.mjs chromium firefox webkit
       - run: npm pack
       - uses: actions/upload-artifact@v7
         with:
