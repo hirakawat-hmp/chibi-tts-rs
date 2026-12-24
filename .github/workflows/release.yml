@@ -46,7 +46,7 @@ jobs:
           # The oldest Linux there is a runner for, so that the commands start on older systems too.
           - { target: linux-x86_64, os: ubuntu-22.04 }
           - { target: linux-arm64, os: ubuntu-22.04-arm }
-          - { target: macos-arm64, os: macos-latest }
+          - { target: macos-arm64, os: macos-15 }
           - { target: macos-x86_64, os: macos-15-intel }
           - { target: windows-x86_64, os: windows-latest }
     runs-on: ${{ matrix.os }}
