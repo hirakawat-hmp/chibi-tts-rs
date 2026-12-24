@@ -24,6 +24,12 @@
 
 モデルの容量をさらに小さくしたいときは、このエンジンで動く0.67 MBの声のモデル [karikari-tts](https://github.com/hirakawat-hmp/karikari-tts) を使えます。このリポジトリは個人による非公式の実装で、Simulacraとは関係ありません。
 
+## 音声の例
+
+[![動画を再生する。mioが「こんにちは。今日は朝から晴れているので、散歩に行きます。」、yamatoが「駅前のパン屋さんで、焼きたてのメロンパンを買いました。」と話す](.github/images/speech.png)](https://cdn.jsdelivr.net/gh/hirakawat-hmp/chibi-tts-rs@main/.github/images/speech.mp4)
+
+画像を押すと動画が開き、`mio` と `yamato` の声を順に聞けます(11秒)。
+
 ## 速度
 
 同じ重みを使い、同じ文章(音声にして約128秒)を、同じCPUの1スレッドで合成して比べました。
@@ -154,7 +160,7 @@ cargo test -- --include-ignored  # models/ のモデルを使うテストも含�
 cd web && scripts/build.sh && npm test
 ```
 
-リリースするときは、`Cargo.toml` と `web/package.json` のバージョンを上げてから、同じ番号のタグ(`v0.1.0` など)をpushします。すべての環境でテストとビルドが成功したときだけ、GitHubのReleasesに実行ファイルとnpmパッケージを公開します。タグをpushする前に確認するには、Actionsの「Release」を手動で実行します。
+リリースするときは、`Cargo.toml` と `web/package.json` のバージョンを上げてから、同じ番号のタグ(`v0.1.0` など)をpushします。すべての環境でテストとビルドが成功したときだけ、GitHubのReleasesに実行ファイルとnpmパッケージを公開します。リリースノートには、その場で測った本家との速度の比較も載せます。タグをpushする前に確認するには、Actionsの「Release」を手動で実行します。
 
 | フォルダ | 内容 |
 |---|---|

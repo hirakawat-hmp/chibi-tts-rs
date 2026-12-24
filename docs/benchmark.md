@@ -22,8 +22,9 @@
 
 ```sh
 cd web && scripts/build.sh && npm install --no-save chibi-runtime@0.4.0 && node bench/compare.mjs
-cargo run --release --example bench models crates/chibi-tts-stream/examples/replies.txt [--lexibit]
 ```
+
+リリースのたびに、同じ比較をGitHub Actionsでも測り、リリースノートに載せます。測定に使うマシンは毎回同じとは限らないので、リリースどうしの値は比べられません。
 
 ### Mac(M1 Pro)
 
