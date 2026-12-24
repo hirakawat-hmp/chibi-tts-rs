@@ -1,18 +1,18 @@
 #!/bin/sh
-# chibi-tts、chibi-yomi、LexiBit-Yomi の公開モデルを取得し、SHA-256 を確かめて models/ に置く
+# chibi-tts、chibi-yomi、LexiBit-Yomi の公開モデルを取得し、SHA-256 を確かめて、引数のフォルダ(既定はこのリポジトリの models/)に置く
 set -eu
-cd "$(dirname "$0")/.."
-mkdir -p models
+to=${1:-$(dirname "$0")/../models}
+mkdir -p "$to"
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1; }
 
 fetch() { # ファイル名 URL SHA-256
-  if [ ! -f "models/$1" ] || [ "$(sha256 "models/$1")" != "$3" ]; then
-    curl -fL --retry 3 -sS -o "models/$1.part" "https://huggingface.co/$2"
-    [ "$(sha256 "models/$1.part")" = "$3" ] || { echo "$1 の SHA-256 が違います" >&2; exit 1; }
-    mv "models/$1.part" "models/$1"
+  if [ ! -f "$to/$1" ] || [ "$(sha256 "$to/$1")" != "$3" ]; then
+    curl -fL --retry 3 -sS -o "$to/$1.part" "https://huggingface.co/$2"
+    [ "$(sha256 "$to/$1.part")" = "$3" ] || { echo "$1 の SHA-256 が違います" >&2; exit 1; }
+    mv "$to/$1.part" "$to/$1"
   fi
-  echo "models/$1"
+  echo "$1"
 }
 
 tts=simulacra-inc/chibi-tts/resolve/f1d97065f3bd87586e2af41aef24e9acc8569c95
