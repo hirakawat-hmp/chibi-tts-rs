@@ -4,7 +4,9 @@ fn main() {
     println!("cargo::rerun-if-changed=lexibit/lexibit.wasm");
     #[cfg(feature = "lexibit")]
     if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() != "wasm32" {
-        lexibit::compile();
+        // Cranelift, which is not optimized in a build script, needs more than the 1 MB of Windows' main thread.
+        let compiler = std::thread::Builder::new().stack_size(64 << 20).spawn(lexibit::compile).unwrap();
+        compiler.join().unwrap();
     }
 }
 
