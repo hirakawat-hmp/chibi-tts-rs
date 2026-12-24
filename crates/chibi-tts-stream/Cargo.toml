@@ -1,0 +1,19 @@
+[package]
+name = "chibi-tts-stream"
+description = "Speaks Japanese text while it is still coming in, with chibi-tts-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["lexibit"]
+lexibit = ["chibi-tts-rs/lexibit"]
+
+[dependencies]
+chibi-tts-rs = { path = "../chibi-tts-rs", default-features = false }
+
+[[example]]
+name = "latency"
+required-features = ["lexibit"]

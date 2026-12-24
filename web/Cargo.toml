@@ -1,0 +1,17 @@
+[package]
+name = "chibi-tts-web"
+description = "chibi-tts-rs for browsers and Node.js; built by scripts/build.sh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+chibi-tts-stream = { path = "../crates/chibi-tts-stream", default-features = false }
+# scripts/build.sh needs the wasm-bindgen command of the same version.
+wasm-bindgen = "=0.2.130"

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" fill="none" role="img" aria-label="chibi-tts-rs: 重みはそのまま、推論だけを速く。ひよこが「今日は雨が降っています。」と話している" font-family="'Hiragino Sans','Yu Gothic','Noto Sans JP','Noto Sans CJK JP',sans-serif">
+<path d="M0 1H1280M0 319H1280" stroke="#f0f0f0" stroke-width="2"/>
+<text x="0" y="142" font-size="76" fill="#f0f0f0" font-weight="700" textLength="500" lengthAdjust="spacingAndGlyphs">chibi-tts-rs</text>
+<text x="2" y="196" font-size="27" fill="#f0f0f0">重みはそのまま、推論だけを速く</text>
+<text x="2" y="236" font-size="20" fill="#a6a6a6">日本語音声合成 chibi-tts の、Rust製CPUエンジン</text>
+<g stroke-linecap="round" stroke-linejoin="round">
+<path d="M792 236V262M778 268L792 262L806 268M792 262V270M832 236V262M818 268L832 262L846 268M832 262V270" stroke="#d9771c" stroke-width="6"/>
+<path d="M734 158C720 150 712 138 712 126C724 128 736 134 744 142" fill="#f0b429" stroke="#7a4a08" stroke-width="5"/>
+<path d="M812 62C860 62 888 98 888 142C888 200 858 240 808 240C758 240 730 204 730 160C730 104 764 62 812 62Z" fill="#ffd24a" stroke="#7a4a08" stroke-width="5"/>
+<path d="M808 238C846 238 872 214 880 180C862 204 838 214 808 214C780 214 756 206 740 190C750 220 776 238 808 238Z" fill="#f0b429"/>
+<path d="M806 62C800 50 802 40 812 32M814 62C814 50 820 42 830 40" stroke="#7a4a08" stroke-width="5"/>
+<path d="M764 156C764 186 784 200 812 192C806 184 804 176 804 164C792 170 776 168 764 156Z" fill="#f0b429" stroke="#7a4a08" stroke-width="5"/>
+<circle cx="846" cy="116" r="8" fill="#2b1a05"/><circle cx="849" cy="113" r="2.6" fill="#fff"/>
+<ellipse cx="832" cy="140" rx="11" ry="7" fill="#f58f6c"/>
+<path d="M882 122L922 126L886 142Z" fill="#f08a24" stroke="#7a4a08" stroke-width="5"/>
+<path d="M886 142L914 158L884 160Z" fill="#d9771c" stroke="#7a4a08" stroke-width="5"/>
+<path d="M950 130.3V169.7M960 114.1V185.9M970 99.4V200.6M980 94.7V205.3M990 108.3V191.7M1000 92.0V208.0M1010 103.9V196.1M1020 110.7V189.3M1030 121.2V178.8M1040 126.2V173.8M1050 119.0V181.0M1060 122.1V177.9M1070 134.3V165.7M1080 128.6V171.4M1090 135.3V164.7M1100 127.2V172.8M1110 99.8V200.2M1120 140.3V159.7M1130 146.7V153.3M1140 135.9V164.1M1150 136.3V163.7M1160 148.0V152.0M1170 148.0V152.0M1180 135.9V164.1M1190 133.6V166.4M1200 136.4V163.6M1210 137.1V162.9M1220 138.1V161.9M1230 137.3V162.7M1240 139.8V160.2M1250 143.1V156.9M1260 145.5V154.5M1270 146.8V153.2" stroke="#f0f0f0" stroke-width="5"/>
+</g>
+<text x="948" y="62" font-size="22" fill="#f0f0f0">今日は雨が降っています。</text>
+<text x="948" y="262" font-size="19" fill="#ff6b52" font-weight="700">このエンジンで合成した声</text>
+<text x="1280" y="262" font-size="19" fill="#a6a6a6" text-anchor="end">1.5秒</text>
+</svg>

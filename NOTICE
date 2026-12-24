@@ -1,0 +1,14 @@
+chibi-tts-rs
+Copyright 2026 hirakawa
+
+This product includes software derived from chibi-runtime
+(https://github.com/simulacra-inc/chibi-runtime), licensed under the Apache License 2.0.
+The changes are listed in UPSTREAM.md.
+
+crates/chibi-tts-rs/lexibit/ holds unmodified runtime files of LexiBit-Yomi
+(https://huggingface.co/sizumita/lexibit-yomi), licensed under the Apache License 2.0.
+crates/chibi-tts-rs/src/lexibit.rs is derived from its bridge.mjs, under the same license.
+
+No model is part of this repository. scripts/fetch-models.sh and web/ download them from their
+publishers: chibi-tts and chibi-yomi (Apache License 2.0), and the weights and dictionary of
+LexiBit-Yomi (CC BY-SA 4.0).
