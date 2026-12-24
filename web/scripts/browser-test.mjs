@@ -1,5 +1,5 @@
 // 試し用のページを本物のブラウザで開き、音声ができるかを確かめる。playwright とビルド済みの dist/、models/ が要る
-//   node test/browser.mjs chromium firefox webkit
+//   node scripts/browser-test.mjs chromium firefox webkit
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
