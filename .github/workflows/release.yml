@@ -76,9 +76,41 @@ jobs:
             chibi-tts-rs-*.zip
           if-no-files-found: error
 
+  # Next to the original chibi-tts, for the release notes. It sets no limit: the machines' speeds vary.
+  benchmark:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: models-${{ hashFiles('scripts/fetch-models.sh') }}
+          enableCrossOsArchive: true
+      - run: scripts/fetch-models.sh
+      - run: npm run build
+        working-directory: web
+      - run: npm install --no-save --no-package-lock chibi-runtime@0.4.0
+        working-directory: web
+      - run: node web/bench/compare.mjs | tee benchmark.md
+      - run: cat benchmark.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: benchmark
+          path: benchmark.md
+
   release:
-    needs: build
-    if: github.ref_type == 'tag'
+    needs: [build, benchmark]
+    # Without the benchmark's table where only that failed.
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -95,10 +127,15 @@ jobs:
         with:
           path: out
           name: npm package
+      - if: needs.benchmark.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: benchmark
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tar xzOf out/chibi-tts-rs-linux-x86_64.tar.gz chibi-tts-rs-linux-x86_64/THIRD_PARTY_LICENSES.html > out/THIRD_PARTY_LICENSES.html
           (cd out && sha256sum * > SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" out/* --verify-tag --generate-notes
+          touch benchmark.md
+          gh release create "$GITHUB_REF_NAME" out/* --verify-tag --notes-file benchmark.md --generate-notes
