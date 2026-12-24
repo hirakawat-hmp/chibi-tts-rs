@@ -1,0 +1,108 @@
+name: Test
+
+# ci.yml runs this on Linux and in browsers, release.yml on every platform.
+on:
+  workflow_call:
+    inputs:
+      all:
+        description: Every platform, not Linux x86-64 alone
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # "portable" is the plain-Rust SIMD, for a CPU without its own.
+        include: >-
+          ${{ fromJSON(inputs.all && '[
+            {"name": "Linux x86-64", "os": "ubuntu-latest"},
+            {"name": "Linux arm64", "os": "ubuntu-24.04-arm"},
+            {"name": "macOS Apple Silicon", "os": "macos-latest"},
+            {"name": "macOS Intel", "os": "macos-15-intel"},
+            {"name": "Windows x86-64", "os": "windows-latest"},
+            {"name": "portable", "os": "ubuntu-latest", "rustflags": "--cfg portable"}
+          ]' || '[
+            {"name": "Linux x86-64", "os": "ubuntu-latest"}
+          ]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      # An empty RUSTFLAGS would switch off the flags of .cargo/config.toml.
+      - if: matrix.rustflags
+        run: echo "RUSTFLAGS=${{ matrix.rustflags }}" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: models-${{ hashFiles('scripts/fetch-models.sh') }}
+          enableCrossOsArchive: true
+      - run: scripts/fetch-models.sh
+      - run: cargo test --workspace --locked -- --include-ignored
+      - name: Speak with the command
+        if: ${{ !matrix.rustflags }}
+        run: |
+          cargo build --release --locked
+          for reader in chibi lexibit; do
+            target/release/chibi-tts-rs -r $reader -v mio -o $reader.wav "今日は朝から晴れているので、散歩に行きます。"
+          done
+          echo "今日は晴れなので、散歩に行きます。" | target/release/chibi-tts-stream -o stream.wav
+      - if: ${{ !matrix.rustflags }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: speech (${{ matrix.name }})
+          path: "*.wav"
+          if-no-files-found: error
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: models-${{ hashFiles('scripts/fetch-models.sh') }}
+          enableCrossOsArchive: true
+      - run: ../scripts/fetch-models.sh
+      - run: npm run build
+      - run: npm test
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm test
+      - run: npm install --no-save --no-package-lock playwright@1.63.0
+      - run: npx playwright install --with-deps chromium firefox webkit
+      - run: node scripts/browser.mjs chromium firefox webkit
+      - run: npm pack
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm package
+          path: web/*.tgz
+          if-no-files-found: error

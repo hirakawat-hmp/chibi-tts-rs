@@ -124,7 +124,7 @@ for await (const speech of tts.stream(llm, { markdown: true })) play(speech);
 
 ## 対応する環境
 
-CIで、変更のたびに次の環境で全テストを動かしています。
+次の環境で全テストを動かしています。変更のたびにx86-64のLinuxとブラウザで、リリースの前にはすべての環境で確かめます。
 
 | 環境 | 確かめていること |
 |---|---|
@@ -152,6 +152,8 @@ cargo test                       # モデルなしで動くもの
 cargo test -- --include-ignored  # models/ を使うものも
 cd web && scripts/build.sh && npm test
 ```
+
+リリースは、`Cargo.toml` と `web/package.json` のバージョンを上げてから、同じ番号のタグ(`v0.1.0` など)をpushして作ります。すべての環境でテストとビルドが通ったときだけ、GitHubのReleasesに実行ファイルとnpmパッケージが載ります。タグを打つ前に試すには、Actionsの「Release」を手動で実行します。
 
 | フォルダ | 中身 |
 |---|---|
