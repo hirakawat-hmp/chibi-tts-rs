@@ -26,9 +26,9 @@
 
 ## 音声の例
 
-[![動画を再生する。mioが「こんにちは。今日は朝から晴れているので、散歩に行きます。」、yamatoが「駅前のパン屋さんで、焼きたてのメロンパンを買いました。」と話す](.github/images/speech.png)](.github/images/speech.mp4)
+[![動画を再生する。mioが「こんにちは。今日は朝から晴れているので、散歩に行きます。」、yamatoが「駅前のパン屋さんで、焼きたてのメロンパンを買いました。」と話す](.github/images/speech.png)](https://cdn.jsdelivr.net/gh/hirakawat-hmp/chibi-tts-rs@main/.github/images/speech.mp4)
 
-画像を押すと動画のページが開き、`mio` と `yamato` の声を順に聞けます(11秒)。
+画像を押すと動画が開き、`mio` と `yamato` の声を順に聞けます(11秒)。
 
 ## 速度
 
