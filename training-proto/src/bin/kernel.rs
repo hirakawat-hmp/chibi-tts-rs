@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 use tts_train_proto::conv::Conv;
-use tts_train_proto::direct::{Direct, PAD, Plane, Simd};
+use tts_train_proto::direct::{Buf, Direct, PAD, Plane, Simd};
 
 struct Case {
     conv: Conv,
@@ -55,9 +55,9 @@ fn read(path: &str) -> Result<Vec<Case>> {
 }
 
 /// `[c][h][w]` を、余白つきの `[h][w][c]` に並べ替える。`swap` なら `[w][h][c]`。
-fn last(x: &[f32], c: usize, (h, w): (usize, usize), swap: bool) -> Vec<f32> {
+fn last(x: &[f32], c: usize, (h, w): (usize, usize), swap: bool) -> Buf {
     let plane = if swap { Plane { h: w, w: h, c } } else { Plane { h, w, c } };
-    let mut out = vec![0.0; plane.len()];
+    let mut out = Buf::zeros(plane.len());
     for k in 0..c {
         for iy in 0..h {
             for ix in 0..w {
@@ -73,10 +73,10 @@ fn last(x: &[f32], c: usize, (h, w): (usize, usize), swap: bool) -> Vec<f32> {
 struct Prepared {
     conv: Direct,
     hw: (usize, usize),
-    x: Vec<f32>,
-    y: Vec<f32>,
-    dy: Vec<f32>,
-    dx: Vec<f32>,
+    x: Buf,
+    y: Buf,
+    dy: Buf,
+    dx: Buf,
 }
 
 fn prepare(case: &Case, simd: Simd) -> Prepared {
@@ -132,6 +132,7 @@ fn main() -> Result<()> {
     }
     let cases = read(&path)?;
     let prepared: Vec<Prepared> = simd.map_or(Vec::new(), |s| cases.iter().map(|c| prepare(c, s)).collect());
+    let mut outs: Vec<_> = prepared.iter().map(|p| (Buf::zeros(p.y.len()), Buf::zeros(p.dx.len()))).collect();
     let (mut y, mut dx, mut col) = (Vec::new(), Vec::new(), Vec::new());
     let mut worst = 0.0f64;
     let mut times = Vec::new();
@@ -143,17 +144,12 @@ fn main() -> Result<()> {
             let middle;
             if simd.is_some() {
                 let p = &prepared[k];
-                y.resize(p.y.len(), 0.0);
-                dx.resize(p.dx.len(), 0.0);
-                if rep == 0 {
-                    y.fill(0.0);
-                    dx.fill(0.0);
-                }
-                p.conv.forward(&p.x, p.hw, &mut y);
+                let (y, dx) = &mut outs[k];
+                p.conv.forward(&p.x, p.hw, y);
                 middle = Instant::now();
-                p.conv.backward(&p.dy, p.hw, &mut dx);
+                p.conv.backward(&p.dy, p.hw, dx);
                 if rep == 0 {
-                    worst = worst.max(error(&y, &p.y)).max(error(&dx, &p.dx));
+                    worst = worst.max(error(y, &p.y)).max(error(dx, &p.dx));
                 }
             } else {
                 case.conv.forward(&case.x, case.hw, &mut y, &mut col);
