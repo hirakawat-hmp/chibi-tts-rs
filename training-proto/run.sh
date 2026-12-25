@@ -22,6 +22,10 @@ echo "== 計測: PyTorch"
 rm -f results/*.json
 $PY py/ref.py critics-time | tee -a results/torch.json
 $PY py/ref.py block-time | tee -a results/torch.json
+if ! grep -q '"device": "cpu"' results/torch.json; then      # GPU で測ったときは、CPU だけの PyTorch とも比べる
+  $PY py/ref.py critics-time --device cpu --steps 5 | tee -a results/torch.json
+  $PY py/ref.py block-time --device cpu | tee -a results/torch.json
+fi
 echo "== 計測: Rust"
 cargo build --release --features "$features"
 bench=target/release/bench

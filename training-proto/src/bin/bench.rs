@@ -87,8 +87,8 @@ fn critics(args: &Args, threads: usize) -> Result<()> {
 
 fn block(args: &Args, threads: usize) -> Result<()> {
     let (utterances, frames, rank, steps) = (
-        args.get("--utterances", 9)?,
-        args.get("--frames", 500)?,
+        args.get("--utterances", 12)?,
+        args.get("--frames", 375)?,
         args.get("--rank", 4)?,
         args.get("--steps", 10)?,
     );
