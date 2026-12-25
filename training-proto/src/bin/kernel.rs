@@ -81,7 +81,7 @@ struct Prepared {
 
 fn prepare(case: &Case, simd: Simd) -> Prepared {
     let swap = case.conv.kernel.1 == 1 && case.hw.1 < 16;
-    let conv = Direct::new(&case.conv, swap, simd);
+    let conv = Direct::new(&case.conv, swap, 1.0, simd);
     let out = case.conv.out(case.hw);
     Prepared {
         hw: if swap { (case.hw.1, case.hw.0) } else { case.hw },

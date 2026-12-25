@@ -3,11 +3,14 @@
 //! 識別器は固定で、本物の音声の側の特徴は先に求めておく。1回の計算は、生成した波形の切り出しを8個に通し、
 //! 敵対的損失と特徴の一致の損失を求め、波形への勾配を返すところまで。定義は chibi-tts の `losses.py`。
 
+use std::sync::Mutex;
+
 use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::Rng;
 use crate::conv::Conv;
+use crate::direct::{Buf, Direct, Plane, Simd};
 use crate::fixture::Fixture;
 use crate::stft::{Spectrum, Stft};
 
@@ -23,24 +26,31 @@ pub enum Kind {
 /// 識別器1個。`convs` の最後が出力の層で、それ以外の層の出力が「特徴」になる。
 pub struct Net {
     pub kind: Kind,
+    /// PyTorch の並びの重み。GPU 版が使う。
     pub convs: Vec<Conv>,
+    /// CPU 版が使う形にした、同じ層。
+    layers: Vec<Direct>,
+    /// 使い終わった作業用の場所。次の切り出しで使い回す。
+    spare: Mutex<Vec<Work>>,
 }
 
 pub struct Critics {
     pub nets: Vec<Net>,
 }
 
-/// 波形1本を識別器1個に通した結果。`acts[l]` は層 `l` の出力(活性化のあと)。
-pub struct Trace {
-    pub input: Vec<f32>,
-    pub dims: Vec<(usize, usize)>,
-    pub acts: Vec<Vec<f32>>,
-    pub out: Vec<f32>,
-    spectrum: Option<Spectrum>,
+/// 識別器1個に波形1本を通すときの、作業用の場所。
+#[derive(Default)]
+struct Work {
+    input: Buf,
+    /// 層ごとの出力(活性化のあと)。最後は出力の層で、活性化はない。
+    acts: Vec<Buf>,
+    /// 層の出力側と入力側の勾配。
+    d: Buf,
+    next: Buf,
 }
 
 /// 本物の音声の側の特徴。`[切り出し][識別器][層]`。
-pub type Features = Vec<Vec<Vec<Vec<f32>>>>;
+pub type Features = Vec<Vec<Vec<Buf>>>;
 
 pub struct Pass {
     pub adversarial: f32,
@@ -86,7 +96,15 @@ impl Critics {
                 let (w, b) = weights(&format!("{tag}.{i}"), co * ci * kernel.0 * kernel.1, co)?;
                 convs.push(Conv { co, ci, kernel, stride, pad, w, b });
             }
-            nets.push(Net { kind, convs });
+            // 周期の識別器は幅が周期(2〜11)しかないので、縦と横を入れ替えて、長いほうを横にする。
+            let swapped = matches!(kind, Kind::Period(_));
+            let slope = |i: usize| if i + 1 == convs.len() { 1.0 } else { SLOPE };
+            let layers = convs
+                .iter()
+                .enumerate()
+                .map(|(i, conv)| Direct::new(conv, swapped, slope(i), Simd::best()))
+                .collect();
+            nets.push(Net { kind, convs, layers, spare: Mutex::default() });
         }
         Ok(Self { nets })
     }
@@ -126,94 +144,158 @@ impl Net {
         }
     }
 
-    pub fn forward(&self, wave: &[f32], col: &mut Vec<f32>) -> Trace {
-        let (input, hw, spectrum) = self.input(wave);
-        let (mut dims, mut acts, mut out) = (vec![hw], Vec::new(), Vec::new());
-        for (i, conv) in self.convs.iter().enumerate() {
-            let x = if i == 0 { &input } else { &acts[i - 1] };
-            let mut y = Vec::new();
-            conv.forward(x, dims[i], &mut y, col);
-            dims.push(conv.out(dims[i]));
-            if i + 1 == self.convs.len() {
-                out = y;
-            } else {
-                for v in &mut y {
-                    *v = if *v > 0.0 { *v } else { SLOPE * *v };
+    /// 波形を、余白つきの並びの入力にする。周期の識別器では `[周期][時刻]`。
+    fn padded_input(&self, wave: &[f32], x: &mut Buf) -> (Plane, Option<Spectrum>) {
+        match &self.kind {
+            Kind::Period(p) => {
+                let plane = Plane { h: *p, w: wave.len().div_ceil(*p), c: 1 };
+                x.reshape(plane.len());
+                for r in 0..*p {
+                    let row = &mut x[plane.inner(r)];
+                    row.fill(0.0);
+                    row.iter_mut().zip(wave[r..].iter().step_by(*p)).for_each(|(x, v)| *x = *v);
                 }
-                acts.push(y);
+                (plane, None)
+            }
+            Kind::Spectrogram(stft) => {
+                let s = stft.magnitude(wave);
+                let plane = Plane { h: s.frames, w: s.bins, c: 1 };
+                x.reshape(plane.len());
+                for (r, row) in s.magnitude.chunks_exact(s.bins).enumerate() {
+                    x[plane.inner(r)].copy_from_slice(row);
+                }
+                (plane, Some(s))
             }
         }
-        Trace { input, dims, acts, out, spectrum }
+    }
+
+    /// 全層を通す。`planes[l]` は層 `l` の入力の並びで、最後は出力の並び。
+    fn forward(&self, wave: &[f32], work: &mut Work) -> (Vec<Plane>, Option<Spectrum>) {
+        let (plane, spectrum) = self.padded_input(wave, &mut work.input);
+        let mut planes = vec![plane];
+        work.acts.resize_with(self.layers.len(), Buf::default);
+        for (l, layer) in self.layers.iter().enumerate() {
+            let hw = (planes[l].h, planes[l].w);
+            let to = layer.planes(hw).1;
+            let (before, after) = work.acts.split_at_mut(l);
+            after[0].reshape(to.len());
+            layer.forward(before.last().unwrap_or(&work.input), hw, &mut after[0]);
+            planes.push(to);
+        }
+        (planes, spectrum)
     }
 
     /// 入力側の勾配を波形側へ戻して `dwave` に足す。
-    fn input_backward(&self, trace: &Trace, d: &[f32], dwave: &mut [f32]) {
+    fn input_backward(&self, plane: Plane, spectrum: Option<&Spectrum>, d: &[f32], dwave: &mut [f32]) {
         match &self.kind {
-            Kind::Period(_) => dwave.iter_mut().zip(d).for_each(|(a, b)| *a += b),
+            Kind::Period(p) => {
+                for r in 0..*p {
+                    let row = &d[plane.inner(r)];
+                    dwave[r..].iter_mut().step_by(*p).zip(row).for_each(|(a, b)| *a += b);
+                }
+            }
             Kind::Spectrogram(stft) => {
-                stft.backward(trace.spectrum.as_ref().expect("スペクトログラムの識別器"), d, dwave)
+                let flat: Vec<f32> = (0..plane.h).flat_map(|r| &d[plane.inner(r)]).copied().collect();
+                stft.backward(spectrum.expect("スペクトログラムの識別器"), &flat, dwave)
             }
         }
     }
+
+    /// 切り出し1つの損失と、波形への勾配。`total` は (切り出しの数、識別器の数、特徴の層の総数)。
+    fn generator_pass(
+        &self,
+        wave: &[f32],
+        real: &[Buf],
+        weight: f32,
+        (crops, nets, layers): (usize, usize, usize),
+    ) -> (f32, f32, Vec<f32>) {
+        let mut work = self.spare.lock().unwrap().pop().unwrap_or_default();
+        let (planes, spectrum) = self.forward(wave, &mut work);
+        let last = self.layers.len();
+        // 出力の層: mean((f - 1)²) を識別器の数で割る。
+        let (plane, out) = (planes[last], &work.acts[last - 1]);
+        let scale = 1.0 / (crops * plane.h * plane.w) as f32 / nets as f32;
+        work.d.reshape(plane.len());
+        let mut adversarial = 0.0;
+        for r in 0..plane.h {
+            for (d, f) in work.d[plane.inner(r)].iter_mut().zip(&out[plane.inner(r)]) {
+                *d = 2.0 * (f - 1.0) * scale;
+                adversarial += (f - 1.0) * (f - 1.0) * scale;
+            }
+        }
+        plane.clear_sides(&mut work.d);
+        let mut matching = 0.0;
+        for l in (0..last).rev() {
+            let plane = planes[l];
+            work.next.reshape(plane.len());
+            self.layers[l].backward(&work.d, (plane.h, plane.w), &mut work.next);
+            std::mem::swap(&mut work.d, &mut work.next);
+            if l == 0 {
+                break;
+            }
+            plane.clear_sides(&mut work.d);
+            // 層 l-1 の出力: 特徴の一致の勾配を足し、活性化を通して戻す。余白はどれも 0 なので、まとめて計算してよい。
+            let scale = 1.0 / (crops * plane.h * plane.w * plane.c) as f32 / layers as f32;
+            matching += scale * match_features(&mut work.d, &work.acts[l - 1], &real[l - 1], weight * scale);
+        }
+        let mut dwave = vec![0.0; wave.len()];
+        self.input_backward(planes[0], spectrum.as_ref(), &work.d, &mut dwave);
+        self.spare.lock().unwrap().push(work);
+        (adversarial, matching, dwave)
+    }
+}
+
+/// `d = (d + step * sign(act - real)) * 活性化の傾き`。返すのは `|act - real|` の和。
+fn match_features(d: &mut [f32], act: &[f32], real: &[f32], step: f32) -> f32 {
+    let mut sums = [0.0f32; 16];
+    for ((d, a), r) in d.chunks_exact_mut(16).zip(act.chunks_exact(16)).zip(real.chunks_exact(16)) {
+        for k in 0..16 {
+            let diff = a[k] - r[k];
+            sums[k] += diff.abs();
+            let sign = if diff == 0.0 { 0.0 } else { step.copysign(diff) };
+            d[k] = (d[k] + sign) * if a[k] > 0.0 { 1.0 } else { SLOPE };
+        }
+    }
+    sums.iter().sum()
 }
 
 impl Critics {
     /// 本物の音声の切り出し `[crops × size]` の特徴。固定した識別器では、声ごとに1回求めれば済む。
     pub fn features(&self, real: &[f32], size: usize) -> Features {
+        let one = |net: &Net, wave: &[f32]| {
+            let mut work = Work::default();
+            net.forward(wave, &mut work);
+            work.acts.pop();
+            work.acts
+        };
         real.par_chunks_exact(size)
-            .map_init(Vec::new, |col, wave| self.nets.iter().map(|net| net.forward(wave, col).acts).collect())
+            .map(|wave| self.nets.par_iter().map(|net| one(net, wave)).collect())
             .collect()
     }
 
     /// 生成した切り出し `fake`(`[crops × size]`)の損失と、波形への勾配。
     pub fn generator_pass(&self, fake: &[f32], size: usize, real: &Features, weight: f32) -> Pass {
-        let crops = fake.len() / size;
-        let (nets, layers) = (self.nets.len() as f32, self.feature_layers() as f32);
+        let total = (fake.len() / size, self.nets.len(), self.feature_layers());
         let mut grad = vec![0.0; fake.len()];
+        // 切り出しと識別器の組ごとに分ける。コアの速さがそろっていなくても、手の空いたコアが次を取る。
         let sums: Vec<(f32, f32)> = fake
             .par_chunks_exact(size)
             .zip(grad.par_chunks_exact_mut(size))
             .zip(real)
-            .map_init(
-                || (Vec::new(), Vec::new(), Vec::new()),
-                |(col, d, next), ((wave, dwave), real)| {
-                    let (mut adversarial, mut matching) = (0.0, 0.0);
-                    for (net, real) in self.nets.iter().zip(real) {
-                        let trace = net.forward(wave, col);
-                        // 出力の層: mean((f - 1)²) を識別器の数で割る。
-                        let scale = 1.0 / (crops * trace.out.len()) as f32 / nets;
-                        d.clear();
-                        d.extend(trace.out.iter().map(|f| 2.0 * (f - 1.0) * scale));
-                        adversarial += trace.out.iter().map(|f| (f - 1.0) * (f - 1.0)).sum::<f32>() * scale;
-                        for l in (0..net.convs.len()).rev() {
-                            net.convs[l].backward(d, trace.dims[l], next, col);
-                            std::mem::swap(d, next);
-                            if l == 0 {
-                                break;
-                            }
-                            // 層 l-1 の出力: 特徴の一致の勾配を足し、活性化を通して戻す。
-                            let (act, real) = (&trace.acts[l - 1], &real[l - 1]);
-                            let scale = 1.0 / (crops * act.len()) as f32 / layers;
-                            let mut sum = 0.0;
-                            for ((g, a), r) in d.iter_mut().zip(act).zip(real) {
-                                let diff = a - r;
-                                sum += diff.abs();
-                                let sign = if diff > 0.0 {
-                                    1.0
-                                } else if diff < 0.0 {
-                                    -1.0
-                                } else {
-                                    0.0
-                                };
-                                *g = (*g + weight * scale * sign) * if *a > 0.0 { 1.0 } else { SLOPE };
-                            }
-                            matching += sum * scale;
-                        }
-                        net.input_backward(&trace, d, dwave);
-                    }
-                    (adversarial, matching)
-                },
-            )
+            .map(|((wave, dwave), real)| {
+                let parts: Vec<_> = self
+                    .nets
+                    .par_iter()
+                    .zip(real)
+                    .map(|(net, real)| net.generator_pass(wave, real, weight, total))
+                    .collect();
+                let mut sum = (0.0, 0.0);
+                for (adversarial, matching, d) in parts {
+                    sum = (sum.0 + adversarial, sum.1 + matching);
+                    dwave.iter_mut().zip(d).for_each(|(a, b)| *a += b);
+                }
+                sum
+            })
             .collect();
         Pass { adversarial: sums.iter().map(|s| s.0).sum(), matching: sums.iter().map(|s| s.1).sum(), grad }
     }

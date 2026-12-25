@@ -30,6 +30,14 @@ impl Buf {
         Self { lines: vec![Line([0.0; 16]); len.div_ceil(16)], len }
     }
 
+    /// 長さを変える。中身は決まっていないが、長さが前と同じなら前のまま。
+    pub fn reshape(&mut self, len: usize) {
+        if self.lines.len() < len.div_ceil(16) {
+            *self = Self::zeros(len);
+        }
+        self.len = len;
+    }
+
     /// 足りなければ 0 で伸ばす。
     fn grow(&mut self, len: usize) {
         if self.len < len {
@@ -88,6 +96,14 @@ impl Plane {
     pub fn inner(&self, y: usize) -> std::ops::Range<usize> {
         let at = y * self.row() + PAD * self.c;
         at..at + self.w * self.c
+    }
+
+    /// 左右の余白を 0 にする。
+    pub fn clear_sides(&self, x: &mut [f32]) {
+        for row in x.chunks_exact_mut(self.row()) {
+            row[..PAD * self.c].fill(0.0);
+            row[(PAD + self.w) * self.c..].fill(0.0);
+        }
     }
 }
 
@@ -149,6 +165,18 @@ trait Lane: Copy {
     /// # Safety
     /// この命令のある CPU で呼ぶこと。
     unsafe fn sub(self, a: Self) -> Self;
+    /// 大きいほう。
+    /// # Safety
+    /// この命令のある CPU で呼ぶこと。
+    unsafe fn max(self, a: Self) -> Self;
+    /// `v > 0 ? v : slope * v`(`slope` は 0 以上 1 以下)。
+    /// # Safety
+    /// この命令のある CPU で呼ぶこと。
+    #[inline(always)]
+    unsafe fn leaky(self, slope: Self) -> Self {
+        // SAFETY: 呼び出し側の約束どおり。
+        unsafe { self.max(Self::splat(0.0).add_mul(self, slope)) }
+    }
     /// 全部の要素の和。
     /// # Safety
     /// この命令のある CPU で呼ぶこと。
@@ -188,6 +216,10 @@ mod x86 {
             unsafe { _mm512_sub_ps(self, a) }
         }
         #[inline(always)]
+        unsafe fn max(self, a: Self) -> Self {
+            unsafe { _mm512_max_ps(self, a) }
+        }
+        #[inline(always)]
         unsafe fn sum(self) -> f32 {
             unsafe { _mm512_reduce_add_ps(self) }
         }
@@ -218,6 +250,10 @@ mod x86 {
         #[inline(always)]
         unsafe fn sub(self, a: Self) -> Self {
             unsafe { _mm256_sub_ps(self, a) }
+        }
+        #[inline(always)]
+        unsafe fn max(self, a: Self) -> Self {
+            unsafe { _mm256_max_ps(self, a) }
         }
         #[inline(always)]
         unsafe fn sum(self) -> f32 {
@@ -258,6 +294,10 @@ mod arm {
             unsafe { vsubq_f32(self, a) }
         }
         #[inline(always)]
+        unsafe fn max(self, a: Self) -> Self {
+            unsafe { vmaxq_f32(self, a) }
+        }
+        #[inline(always)]
         unsafe fn sum(self) -> f32 {
             unsafe { vaddvq_f32(self) }
         }
@@ -292,6 +332,10 @@ impl Lane for f32 {
         self - a
     }
     #[inline(always)]
+    unsafe fn max(self, a: Self) -> Self {
+        f32::max(self, a)
+    }
+    #[inline(always)]
     unsafe fn sum(self) -> f32 {
         self
     }
@@ -314,6 +358,7 @@ unsafe fn tile<V: Lane, const P: usize, const N: usize>(
     x: *const f32,
     step: usize,
     bias: &[V; N],
+    slope: f32,
     y: *mut f32,
     jump: usize,
 ) {
@@ -338,7 +383,7 @@ unsafe fn tile<V: Lane, const P: usize, const N: usize>(
         }
         for (p, a) in acc.iter().enumerate() {
             for (r, v) in a.iter().enumerate() {
-                v.store(y.add(p * jump + r * V::WIDTH));
+                v.leaky(V::splat(slope)).store(y.add(p * jump + r * V::WIDTH));
             }
         }
     }
@@ -418,12 +463,13 @@ unsafe fn spread<V: Lane>(x: [*const f32; 6], len: usize, out: &mut [f32]) {
 /// # Safety
 /// `V` の命令のある CPU で呼ぶこと。各 `y` に `len` 個が書け、`bias` の長さが `V::WIDTH` の倍数であること。
 #[inline(always)]
-unsafe fn collect<V: Lane>(m: &[f32], len: usize, bias: &[f32], y: [*mut f32; 4]) {
+unsafe fn collect<V: Lane>(m: &[f32], len: usize, (bias, slope): (&[f32], f32), y: [*mut f32; 4]) {
     let c = bias.len();
     assert!(m.len() >= 6 * len && len.is_multiple_of(c) && c.is_multiple_of(V::WIDTH));
     // SAFETY: 書く範囲は呼び出し側の約束どおりで、読む範囲は上で確かめた。
     unsafe {
         let (two, four, eight) = (V::splat(2.0), V::splat(4.0), V::splat(8.0));
+        let slope = V::splat(slope);
         for p in (0..len).step_by(c) {
             for l in (0..c).step_by(V::WIDTH) {
                 let k = p + l;
@@ -431,10 +477,10 @@ unsafe fn collect<V: Lane>(m: &[f32], len: usize, bias: &[f32], y: [*mut f32; 4]
                 let m: [V; 6] = std::array::from_fn(|t| V::load(m.as_ptr().add(t * len + k)));
                 let (s, d) = (m[1].add(m[2]).add(b), m[1].sub(m[2]).add(b));
                 let (s2, d2) = (m[3].add(m[4]), m[3].sub(m[4]));
-                m[0].add(s).add(s2).store(y[0].add(k));
-                d.add_mul(d2, two).store(y[1].add(k));
-                s.add_mul(s2, four).store(y[2].add(k));
-                m[5].add(d).add_mul(d2, eight).store(y[3].add(k));
+                m[0].add(s).add(s2).leaky(slope).store(y[0].add(k));
+                d.add_mul(d2, two).leaky(slope).store(y[1].add(k));
+                s.add_mul(s2, four).leaky(slope).store(y[2].add(k));
+                m[5].add(d).add_mul(d2, eight).leaky(slope).store(y[3].add(k));
             }
         }
     }
@@ -463,6 +509,8 @@ struct Op {
     wino: Buf,
     /// 出力に足す値。`[no]`。
     bias: Vec<f32>,
+    /// 出力の活性化(負の側の傾き)。1 なら何もしない。
+    slope: f32,
     phases: Vec<Phase>,
     /// 同じ `Phase` の中で次の画素へ進むとき、入力と出力が進む画素の数。
     step: usize,
@@ -499,7 +547,7 @@ impl Op {
         &self,
         block: usize,
         w: &[f32],
-        bias: &[f32],
+        (bias, slope): (&[f32], f32),
         rows: &[Tap],
         x: &[f32],
         (y, to, width): (&mut [f32], usize, usize),
@@ -525,6 +573,7 @@ impl Op {
                 let (w, x, y) = (w.as_ptr(), x.as_ptr(), y.as_mut_ptr().add(to));
                 let mut at = 0;
                 if no == 1 {
+                    assert!(slope == 1.0, "出力が1チャンネルの層の活性化には対応していない");
                     while at + 8 <= count {
                         dots::<V, 8>(w, ni, taps, x.add(at * step), step, bias[0], y.add(at * jump), jump);
                         at += 8;
@@ -545,7 +594,7 @@ impl Op {
                     macro_rules! tiles {
                         ($($p:literal)*) => {
                             match size {
-                                $($p => tile::<V, $p, N>(w, ni, taps, x, step, &bias, y, jump),)*
+                                $($p => tile::<V, $p, N>(w, ni, taps, x, step, &bias, slope, y, jump),)*
                                 _ => unreachable!(),
                             }
                         };
@@ -589,11 +638,19 @@ impl Op {
             for t in 0..6 {
                 for block in 0..no / self.lanes {
                     let to = (&mut s.y[..], t * out, ys.w);
-                    self.strip::<V, N>(block, &self.wino, &s.zero, &[(t, t * len)], &s.x, to, &mut s.taps);
+                    self.strip::<V, N>(
+                        block,
+                        &self.wino,
+                        (&s.zero, 1.0),
+                        &[(t, t * len)],
+                        &s.x,
+                        to,
+                        &mut s.taps,
+                    );
                 }
             }
             let rows = std::array::from_fn(|r| y[ys.inner(oy + r)].as_mut_ptr());
-            collect::<V>(&s.y, out, &self.bias, rows);
+            collect::<V>(&s.y, out, (&self.bias, self.slope), rows);
         }
     }
 
@@ -626,7 +683,9 @@ impl Op {
                 list.extend((0..self.kernel.0).filter_map(|ky| Some((ky, rows(oy, ky)? * xs.row()))));
                 let to = (&mut *y, ys.inner(oy).start, ys.w);
                 // SAFETY: 呼び出し側の約束どおり。
-                unsafe { self.strip::<V, N>(block, &self.w, &self.bias, &list, x, to, &mut s.taps) };
+                unsafe {
+                    self.strip::<V, N>(block, &self.w, (&self.bias, self.slope), &list, x, to, &mut s.taps)
+                };
             }
         }
         SCRATCH.set(scratch);
@@ -690,7 +749,8 @@ macro_rules! with_simd {
 impl Direct {
     /// PyTorch の並び(`[co, ci, kh, kw]`)の重みから作る。`swapped` なら縦と横を入れ替える
     /// (周期の識別器は幅が数サンプルしかないので、長い方向を横にする)。
-    pub fn new(conv: &Conv, swapped: bool, simd: Simd) -> Self {
+    /// `slope` は、順伝播の出力に掛ける leaky ReLU の負の側の傾き(1 なら何もしない)。
+    pub fn new(conv: &Conv, swapped: bool, slope: f32, simd: Simd) -> Self {
         assert!(simd.available(), "この CPU では {simd:?} を使えません");
         let flip = |(a, b): (usize, usize)| if swapped { (b, a) } else { (a, b) };
         let (ci, co) = (conv.ci, conv.co);
@@ -733,6 +793,7 @@ impl Direct {
             w: pack(co, ci, kernel.0, &weight),
             wino: wino(co, ci, &weight),
             bias: conv.b.clone(),
+            slope,
             phases: vec![Phase { first: 0, taps: (0..kernel.1).map(|kx| (kx, PAD - pad.1 + kx)).collect() }],
             step: stride.1,
             jump: 1,
@@ -754,6 +815,7 @@ impl Direct {
             // 逆伝播は、縦のタップを逆順にした畳み込みと同じ。
             wino: wino(ci, co, &|o, i, ky, kx| weight(i, o, 2 - ky, kx)),
             bias: vec![0.0; ci],
+            slope: 1.0,
             phases: (0..stride.1).map(phase).collect(),
             step: 1,
             jump: stride.1,
