@@ -17,29 +17,29 @@ pub fn exp(x: f32) -> f32 {
 
 /// exp(x) for x <= 0.
 #[inline(always)]
-pub fn exp_negative4(x: v128) -> v128 {
-    let x = f32x4_max(x, f32x4_splat(-87.0));
-    let n = f32x4_nearest(f32x4_mul(x, f32x4_splat(LOG2_E)));
-    let r = madd(n, f32x4_splat(-std::f32::consts::LN_2), x);
-    let mut p = f32x4_splat(0.008_333_45);
+pub fn exp_negative<L: Lanes>(x: L) -> L {
+    let x = x.max(L::splat(-87.0));
+    let n = x.mul(L::splat(LOG2_E)).nearest();
+    let r = n.madd(L::splat(-std::f32::consts::LN_2), x);
+    let mut p = L::splat(0.008_333_45);
     for c in [0.041_666_42, 0.166_666_67, 0.5, 1.0, 1.0] {
-        p = madd(p, r, f32x4_splat(c));
+        p = p.madd(r, L::splat(c));
     }
-    f32x4_mul(p, i32x4_shl(i32x4_add(i32x4_trunc_sat_f32x4(n), i32x4_splat(127)), 23))
+    p.mul(n.power())
 }
 
 /// The erf form, as PyTorch's F.gelu: max(x, 0) - |x|/2 · erfc(|x|/√2), with erfc by Abramowitz and Stegun 7.1.26.
 #[inline(always)]
-pub fn gelu4(x: v128) -> v128 {
-    let a = f32x4_abs(x);
-    let one = f32x4_splat(1.0);
-    let t = f32x4_div(one, madd(f32x4_splat(0.327_591_1 * FRAC_1_SQRT_2), a, one));
-    let mut p = f32x4_splat(1.061_405_4);
+pub fn gelu<L: Lanes>(x: L) -> L {
+    let a = x.abs();
+    let one = L::splat(1.0);
+    let t = one.div(L::splat(0.327_591_1 * FRAC_1_SQRT_2).madd(a, one));
+    let mut p = L::splat(1.061_405_4);
     for c in [-1.453_152_1, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
-        p = madd(p, t, f32x4_splat(c));
+        p = p.madd(t, L::splat(c));
     }
-    let e = f32x4_mul(f32x4_mul(t, p), exp_negative4(f32x4_mul(f32x4_mul(a, a), f32x4_splat(-0.5))));
-    madd(f32x4_mul(a, f32x4_splat(-0.5)), e, f32x4_max(x, f32x4_splat(0.0)))
+    let e = t.mul(p).mul(exp_negative(a.mul(a).mul(L::splat(-0.5))));
+    a.mul(L::splat(-0.5)).madd(e, x.max(L::splat(0.0)))
 }
 
 /// (sin x, cos x), within a few ulp for |x| below about 10^4: x reduced by multiples of pi/2 in three parts (Cody and
@@ -104,8 +104,8 @@ mod tests {
         assert!(worst(positive, |x| (ln(x) as f64 - (x as f64).ln()).abs()) < 1e-6);
         let four = |f: fn(v128) -> v128, x: f32| lanes(f(f32x4_splat(x)))[2] as f64;
         let below = (0..200_000).map(|i| i as f32 * -4e-4);
-        assert!(worst(below, |x| (four(exp_negative4, x) / (x as f64).exp() - 1.0).abs()) < 1e-5);
-        assert!(worst(near(4e-5), |x| (four(gelu4, x) - gelu64(x as f64)).abs()) < 2e-6);
+        assert!(worst(below, |x| (four(exp_negative, x) / (x as f64).exp() - 1.0).abs()) < 1e-5);
+        assert!(worst(near(4e-5), |x| (four(gelu, x) - gelu64(x as f64)).abs()) < 2e-6);
     }
 
     fn gelu64(x: f64) -> f64 {
