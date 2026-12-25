@@ -377,16 +377,16 @@ unsafe fn eight_unsigned<const R: usize>(
                 std::array::from_fn(|v| _mm256_loadu_si256(w.as_ptr().add(64 * g + 32 * v).cast()));
             for (l, acc) in acc.iter_mut().enumerate() {
                 let four = x.as_ptr().add(l * inputs + 4 * g).cast::<i32>().read_unaligned();
-                for v in 0..2 {
-                    acc[v] = _mm256_dpbusd_avx_epi32(acc[v], _mm256_set1_epi32(four), ws[v]);
+                for (acc, ws) in acc.iter_mut().zip(ws) {
+                    *acc = _mm256_dpbusd_avx_epi32(*acc, _mm256_set1_epi32(four), ws);
                 }
             }
         }
         for (acc, out) in acc.iter().zip(out) {
-            for v in 0..2 {
+            for (v, sum) in acc.iter().enumerate() {
                 let excess = _mm256_loadu_si256(excess.as_ptr().add(8 * v).cast());
                 let to = out.as_mut_ptr().add(8 * v);
-                _mm256_storeu_si256(to.cast(), _mm256_sub_epi32(acc[v], excess));
+                _mm256_storeu_si256(to.cast(), _mm256_sub_epi32(*sum, excess));
             }
         }
     }
@@ -405,15 +405,15 @@ unsafe fn eight_signed(w: &[i8], x: &[u8], inputs: usize, out: &mut Products) {
             for (l, acc) in acc.iter_mut().enumerate() {
                 let xs = _mm256_set1_epi32(x.as_ptr().add(l * inputs + 4 * g).cast::<i32>().read_unaligned());
                 let size = _mm256_abs_epi8(xs);
-                for v in 0..2 {
-                    let pairs = _mm256_maddubs_epi16(size, _mm256_sign_epi8(ws[v], xs));
-                    acc[v] = _mm256_add_epi32(acc[v], _mm256_madd_epi16(pairs, ones));
+                for (acc, ws) in acc.iter_mut().zip(ws) {
+                    let pairs = _mm256_maddubs_epi16(size, _mm256_sign_epi8(ws, xs));
+                    *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(pairs, ones));
                 }
             }
         }
         for (acc, out) in acc.iter().zip(out) {
-            for v in 0..2 {
-                _mm256_storeu_si256(out.as_mut_ptr().add(8 * v).cast(), acc[v]);
+            for (v, sum) in acc.iter().enumerate() {
+                _mm256_storeu_si256(out.as_mut_ptr().add(8 * v).cast(), *sum);
             }
         }
     }
@@ -422,6 +422,8 @@ unsafe fn eight_signed(w: &[i8], x: &[u8], inputs: usize, out: &mut Products) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Run<'a> = dyn Fn(&[i8], &[u8], &[u8], &[i32], &mut Products) + 'a;
 
     /// All that the CPU has, at the ends of the range too.
     #[test]
@@ -439,7 +441,7 @@ mod tests {
         };
         let excess: Vec<i32> =
             (0..32).map(|o| 128 * (0..inputs).map(|i| weight(i, o)).sum::<i32>()).collect();
-        let check = |rows: usize, panels: usize, run: &dyn Fn(&[i8], &[u8], &[u8], &[i32], &mut Products)| {
+        let check = |rows: usize, panels: usize, run: &Run| {
             let mut out = [[0; 16]; 16];
             let n = rows * inputs;
             run(&w[..panels * 16 * inputs], &x[..n], &high[..n], &excess[..panels * 16], &mut out);
