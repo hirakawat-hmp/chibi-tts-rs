@@ -3,7 +3,7 @@
 use core::arch::x86_64::*;
 use core::mem::transmute;
 
-use super::{Lanes, PANEL, Products, Work, product};
+use super::{Dense, Lanes, PANEL, Products, Work, by_four, product};
 
 pub type v128 = __m128;
 
@@ -211,39 +211,12 @@ impl Lanes for __m256 {
         }
     }
     #[inline(always)]
-    unsafe fn four_rows(
-        x: *const f32,
-        xs: usize,
-        w: *const f32,
-        ws: usize,
-        n: usize,
-        y: *mut f32,
-        ys: usize,
-    ) {
-        unsafe { product::<Self, 4, 2>(x, xs, w, ws, n, y, ys, true) }
+    unsafe fn four_rows(m: Dense) {
+        unsafe { product::<Self, 4, 2>(m, true) }
     }
     #[inline(always)]
-    unsafe fn scores(x: *const f32, xs: usize, w: *const f32, n: usize, y: *mut f32, ys: usize, rows: usize) {
-        for r in (0..rows).step_by(4) {
-            unsafe { product::<Self, 4, 2>(x.add(r * xs), xs, w, PANEL, n, y.add(r * ys), ys, false) };
-        }
-    }
-    #[inline(always)]
-    unsafe fn values(
-        x: *const f32,
-        xs: usize,
-        w: *const f32,
-        n: usize,
-        y: *mut f32,
-        width: usize,
-        rows: usize,
-    ) {
-        for o in (0..width).step_by(PANEL) {
-            for r in (0..rows).step_by(4) {
-                let y = unsafe { y.add(r * width + o) };
-                unsafe { product::<Self, 4, 2>(x.add(r * xs), xs, w.add(o), width, n, y, width, false) };
-            }
-        }
+    unsafe fn rows(m: Dense, rows: usize, panels: usize) {
+        unsafe { by_four::<Self, 2>(m, rows, panels) }
     }
 }
 
@@ -328,71 +301,33 @@ impl Lanes for __m512 {
         }
     }
     #[inline(always)]
-    unsafe fn four_rows(
-        x: *const f32,
-        xs: usize,
-        w: *const f32,
-        ws: usize,
-        n: usize,
-        y: *mut f32,
-        ys: usize,
-    ) {
-        unsafe { product::<Self, 4, 1>(x, xs, w, ws, n, y, ys, true) }
+    unsafe fn four_rows(m: Dense) {
+        unsafe { product::<Self, 4, 1>(m, true) }
     }
     #[inline(always)]
-    unsafe fn scores(x: *const f32, xs: usize, w: *const f32, n: usize, y: *mut f32, ys: usize, rows: usize) {
-        let mut r = 0;
-        while r < rows {
-            unsafe {
-                let (x, y) = (x.add(r * xs), y.add(r * ys));
-                r += match rows - r {
-                    13.. => {
-                        product::<Self, 16, 1>(x, xs, w, PANEL, n, y, ys, false);
-                        16
-                    }
-                    5.. => {
-                        product::<Self, 8, 1>(x, xs, w, PANEL, n, y, ys, false);
-                        8
-                    }
-                    _ => {
-                        product::<Self, 4, 1>(x, xs, w, PANEL, n, y, ys, false);
-                        4
-                    }
-                };
-            }
-        }
-    }
-    #[inline(always)]
-    unsafe fn values(
-        x: *const f32,
-        xs: usize,
-        w: *const f32,
-        n: usize,
-        y: *mut f32,
-        width: usize,
-        rows: usize,
-    ) {
-        let mut o = 0;
-        while o < width {
-            let panels = match (width - o) / PANEL {
+    unsafe fn rows(m: Dense, rows: usize, panels: usize) {
+        let mut p = 0;
+        while p < panels {
+            // Threes, and twos where the rest is two or four.
+            let count = match panels - p {
                 1 => 1,
-                3 => 3,
-                _ => 2,
+                2 | 4 => 2,
+                _ => 3,
             };
             for r in (0..rows).step_by(8) {
                 unsafe {
-                    let (x, w, y) = (x.add(r * xs), w.add(o), y.add(r * width + o));
-                    match (rows - r > 4, panels) {
-                        (true, 3) => product::<Self, 8, 3>(x, xs, w, width, n, y, width, false),
-                        (true, 2) => product::<Self, 8, 2>(x, xs, w, width, n, y, width, false),
-                        (true, _) => product::<Self, 8, 1>(x, xs, w, width, n, y, width, false),
-                        (false, 3) => product::<Self, 4, 3>(x, xs, w, width, n, y, width, false),
-                        (false, 2) => product::<Self, 4, 2>(x, xs, w, width, n, y, width, false),
-                        (false, _) => product::<Self, 4, 1>(x, xs, w, width, n, y, width, false),
+                    let m = m.from(r, p);
+                    match (rows - r > 4, count) {
+                        (true, 3) => product::<Self, 8, 3>(m, false),
+                        (true, 2) => product::<Self, 8, 2>(m, false),
+                        (true, _) => product::<Self, 8, 1>(m, false),
+                        (false, 3) => product::<Self, 4, 3>(m, false),
+                        (false, 2) => product::<Self, 4, 2>(m, false),
+                        (false, _) => product::<Self, 4, 1>(m, false),
                     }
                 }
             }
-            o += panels * PANEL;
+            p += count;
         }
     }
 }

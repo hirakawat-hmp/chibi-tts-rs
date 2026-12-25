@@ -382,11 +382,11 @@ impl Work for Accumulate<'_> {
             let width = (outputs - o).min(PANEL);
             for r in (0..rows).step_by(4) {
                 if width == PANEL && rows - r >= 4 {
-                    unsafe {
-                        let (x, w) = (x.as_ptr().add(r * inputs), w.as_ptr().add(o));
-                        let y = y.as_mut_ptr().add(r * outputs + o);
-                        L::four_rows(x, inputs, w, outputs, inputs, y, outputs);
-                    }
+                    let (x, w) = (x[r * inputs..].as_ptr(), w[o..].as_ptr());
+                    let y = y[r * outputs + o..].as_mut_ptr();
+                    let m = Dense { x, xs: inputs, w, ws: outputs, ps: PANEL, y, ys: outputs, n: inputs };
+                    // SAFETY: the lengths are checked above.
+                    unsafe { L::four_rows(m) };
                     continue;
                 }
                 for r in r..rows.min(r + 4) {

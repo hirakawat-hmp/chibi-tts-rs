@@ -159,10 +159,18 @@ impl<F: FnMut(usize, &[f32])> Work for Attention<'_, F> {
         for from in (0..self.rows).step_by(QUERIES) {
             let count = QUERIES.min(self.rows - from);
             let x = self.queries[from * width..(from + count.next_multiple_of(4)) * width].as_ptr();
-            for (p, keys) in keys.chunks_exact(PANEL * width).enumerate() {
-                let y = scores[p * PANEL..].as_mut_ptr();
-                unsafe { L::scores(x, width, keys.as_ptr(), width, y, padded, count) };
-            }
+            let y = scores.as_mut_ptr();
+            let m = Dense {
+                x,
+                xs: width,
+                w: keys.as_ptr(),
+                ws: PANEL,
+                ps: PANEL * width,
+                y,
+                ys: padded,
+                n: width,
+            };
+            unsafe { L::rows(m, count, padded / PANEL) };
             let mut sums = [0f32; QUERIES];
             let groups = scores.chunks_exact_mut(4 * padded).zip(sums.chunks_exact_mut(4));
             for (rows, sums) in groups.take(count.div_ceil(4)) {
@@ -171,9 +179,9 @@ impl<F: FnMut(usize, &[f32])> Work for Attention<'_, F> {
                 }
                 sums.copy_from_slice(&exponentials::<L>(rows, scale));
             }
-            unsafe {
-                L::values(scores.as_ptr(), padded, values.as_ptr(), n, out.as_mut_ptr(), width, count);
-            }
+            let (x, y) = (scores.as_ptr(), out.as_mut_ptr());
+            let m = Dense { x, xs: padded, w: values.as_ptr(), ws: width, ps: PANEL, y, ys: width, n };
+            unsafe { L::rows(m, count, width / PANEL) };
             for (r, row) in out.chunks_exact_mut(width).enumerate().take(count) {
                 // The softmax's division, left to here, where there are fewer values.
                 let inverse = 1.0 / sums[r];

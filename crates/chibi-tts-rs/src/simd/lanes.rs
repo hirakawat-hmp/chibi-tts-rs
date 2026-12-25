@@ -52,50 +52,69 @@ pub trait Lanes: Copy {
     fn products(w: &[i8], x: &[u8], inputs: usize, size: (usize, usize), excess: &[i32], out: &mut Products);
 
     /// y[4 rows][16] += x[4 rows][n] · w[n][16], as `product`.
-    unsafe fn four_rows(x: *const f32, xs: usize, w: *const f32, ws: usize, n: usize, y: *mut f32, ys: usize);
+    ///
+    /// # Safety
+    /// As there.
+    unsafe fn four_rows(m: Dense);
 
-    /// `product` of 32 rows or fewer, in the shape that suits: y[rows][16] = x[rows][n] · w[n][16]. It may take the rows
-    /// up to the next multiple of 4.
-    unsafe fn scores(x: *const f32, xs: usize, w: *const f32, n: usize, y: *mut f32, ys: usize, rows: usize);
-
-    /// The same of `width` outputs, a multiple of 16: y[rows][width] = x[rows][n] · w[n][width].
-    unsafe fn values(
-        x: *const f32,
-        xs: usize,
-        w: *const f32,
-        n: usize,
-        y: *mut f32,
-        width: usize,
-        rows: usize,
-    );
+    /// `product` of any rows and panels, in the shapes that suit. It may take the rows up to the next multiple of 4.
+    ///
+    /// # Safety
+    /// As there.
+    unsafe fn rows(m: Dense, rows: usize, panels: usize);
 }
 
-/// y[R rows][V vectors] = x[R rows][n] · w[n][V vectors], plus what y held when `add`; the rows of x, w and y are xs, ws
-/// and ys apart.
+/// The matrices of a product, y = x · w. The rows of x, w and y are xs, ws and ys apart; w has 16 outputs a panel, and the
+/// panels are ps apart.
+#[derive(Clone, Copy)]
+pub struct Dense {
+    pub x: *const f32,
+    pub xs: usize,
+    pub w: *const f32,
+    pub ws: usize,
+    pub ps: usize,
+    pub y: *mut f32,
+    pub ys: usize,
+    /// The columns of x and rows of w.
+    pub n: usize,
+}
+
+impl Dense {
+    /// The product of the rows from `row` and the panels from `panel`.
+    ///
+    /// # Safety
+    /// The matrices have them.
+    #[inline(always)]
+    pub unsafe fn from(self, row: usize, panel: usize) -> Dense {
+        unsafe {
+            Dense {
+                x: self.x.add(row * self.xs),
+                w: self.w.add(panel * self.ps),
+                y: self.y.add(row * self.ys + panel * PANEL),
+                ..self
+            }
+        }
+    }
+}
+
+/// y[R rows][V vectors] = x[R rows][n] · w[n][V vectors], plus what y held when `add`.
 ///
 /// # Safety
-/// The three arrays hold those rows.
+/// The matrices have those rows, and vectors enough in whole panels.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn product<L: Lanes, const R: usize, const V: usize>(
-    x: *const f32,
-    xs: usize,
-    w: *const f32,
-    ws: usize,
-    n: usize,
-    y: *mut f32,
-    ys: usize,
-    add: bool,
-) {
+pub unsafe fn product<L: Lanes, const R: usize, const V: usize>(m: Dense, add: bool) {
     unsafe {
         let mut acc = [[L::splat(0.0); V]; R];
         if add {
-            acc = std::array::from_fn(|r| std::array::from_fn(|v| L::read(y.add(r * ys + L::N * v))));
+            acc = std::array::from_fn(|r| std::array::from_fn(|v| L::read(m.y.add(r * m.ys + L::N * v))));
         }
-        for i in 0..n {
-            let line: [L; V] = std::array::from_fn(|v| L::read(w.add(i * ws + L::N * v)));
+        for i in 0..m.n {
+            let line: [L; V] = std::array::from_fn(|v| {
+                let (panel, within) = (L::N * v / PANEL, L::N * v % PANEL);
+                L::read(m.w.add(i * m.ws + panel * m.ps + within))
+            });
             for (r, acc) in acc.iter_mut().enumerate() {
-                let a = L::splat(*x.add(r * xs + i));
+                let a = L::splat(*m.x.add(r * m.xs + i));
                 for v in 0..V {
                     acc[v] = a.madd(line[v], acc[v]);
                 }
@@ -103,8 +122,21 @@ pub unsafe fn product<L: Lanes, const R: usize, const V: usize>(
         }
         for (r, acc) in acc.iter().enumerate() {
             for (v, lanes) in acc.iter().enumerate() {
-                lanes.write(y.add(r * ys + L::N * v));
+                lanes.write(m.y.add(r * m.ys + L::N * v));
             }
+        }
+    }
+}
+
+/// `Lanes::rows` four rows and a panel of V vectors at a time.
+///
+/// # Safety
+/// As there.
+#[inline(always)]
+pub unsafe fn by_four<L: Lanes, const V: usize>(m: Dense, rows: usize, panels: usize) {
+    for p in 0..panels {
+        for r in (0..rows).step_by(4) {
+            unsafe { product::<L, 4, V>(m.from(r, p), false) };
         }
     }
 }
@@ -206,39 +238,12 @@ impl Lanes for v128 {
         kernel(w, x, inputs, out);
     }
     #[inline(always)]
-    unsafe fn four_rows(
-        x: *const f32,
-        xs: usize,
-        w: *const f32,
-        ws: usize,
-        n: usize,
-        y: *mut f32,
-        ys: usize,
-    ) {
-        unsafe { product::<Self, 4, 4>(x, xs, w, ws, n, y, ys, true) }
+    unsafe fn four_rows(m: Dense) {
+        unsafe { product::<Self, 4, 4>(m, true) }
     }
     #[inline(always)]
-    unsafe fn scores(x: *const f32, xs: usize, w: *const f32, n: usize, y: *mut f32, ys: usize, rows: usize) {
-        for r in (0..rows).step_by(4) {
-            unsafe { product::<Self, 4, 4>(x.add(r * xs), xs, w, PANEL, n, y.add(r * ys), ys, false) };
-        }
-    }
-    #[inline(always)]
-    unsafe fn values(
-        x: *const f32,
-        xs: usize,
-        w: *const f32,
-        n: usize,
-        y: *mut f32,
-        width: usize,
-        rows: usize,
-    ) {
-        for o in (0..width).step_by(PANEL) {
-            for r in (0..rows).step_by(4) {
-                let y = unsafe { y.add(r * width + o) };
-                unsafe { product::<Self, 4, 4>(x.add(r * xs), xs, w.add(o), width, n, y, width, false) };
-            }
-        }
+    unsafe fn rows(m: Dense, rows: usize, panels: usize) {
+        unsafe { by_four::<Self, 4>(m, rows, panels) }
     }
 }
 
