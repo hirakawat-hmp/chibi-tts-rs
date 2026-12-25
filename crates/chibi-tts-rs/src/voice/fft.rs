@@ -37,7 +37,8 @@ impl Fft {
     }
 
     /// The forward transform of `from`, real and imaginary parts, into `to`.
-    #[inline(always)]
+    // Inlined for the instructions of the caller, which on the other targets are the same everywhere.
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     pub fn run<L: Lanes>(&self, from: [&[f32]; 2], to: [&mut [f32]; 2]) {
         let n = self.size;
         let [re, im] = to;

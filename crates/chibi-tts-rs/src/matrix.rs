@@ -210,7 +210,9 @@ impl Work for Product<'_> {
     fn with<L: Lanes>(self) -> Vec<f32> {
         let Product { w: p, x, bias, rows } = self;
         let (inputs, outputs) = (p.inputs, p.outputs);
-        let mut rounded = vec![0u8; rows.next_multiple_of(4) * inputs];
+        let (most_rows, most_panels) = L::block();
+        // With rows enough after the last for a block that starts at it.
+        let mut rounded = vec![0u8; (rows + most_rows - 1) * inputs];
         let ranges: Vec<(f32, f32)> = x
             .chunks_exact(inputs)
             .zip(rounded.chunks_exact_mut(inputs))
@@ -220,7 +222,6 @@ impl Work for Product<'_> {
             rounded.iter_mut().for_each(|b| *b ^= 128);
         }
         let mut y = vec![0f32; rows * outputs];
-        let (most_rows, most_panels) = L::block();
         // Panels outside, so that they stay in the first-level cache over all the rows.
         let mut unpacked =
             vec![0i8; if matches!(p.w, Bytes::Blocks(_)) { most_panels * PANEL * inputs } else { 0 }];
