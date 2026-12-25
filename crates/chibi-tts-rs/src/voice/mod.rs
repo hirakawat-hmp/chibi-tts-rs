@@ -15,6 +15,7 @@ use crate::gguf::Gguf;
 use crate::load::Loader;
 use crate::matrix::{Linear, Precision, accumulate, by_inputs};
 use crate::nn::{Memory, Norm, add, gelu};
+use crate::simd::{Lanes, Work, widest};
 use crate::weights::Weights;
 use crate::{Error, Utterance};
 
@@ -315,18 +316,39 @@ fn rotate(x: &[f32], angles: &[(f32, f32)], out: &mut [f32]) {
 
 /// Depthwise convolution along rows with w[taps, channels], zero padded to keep the length.
 fn depthwise(x: &[f32], w: &[f32], bias: &[f32]) -> Vec<f32> {
-    let d = bias.len();
-    let (rows, reach) = (x.len() / d, w.len() / d / 2);
-    let mut y = bias.repeat(rows);
-    for (k, w) in w.chunks_exact(d).enumerate() {
-        for t in 0..rows {
-            let Some(s) = (t + k).checked_sub(reach).filter(|s| *s < rows) else { continue };
-            for ((y, x), w) in y[t * d..(t + 1) * d].iter_mut().zip(&x[s * d..(s + 1) * d]).zip(w) {
-                *y += x * w;
+    widest(Depthwise { x, w, bias })
+}
+
+struct Depthwise<'a> {
+    x: &'a [f32],
+    w: &'a [f32],
+    bias: &'a [f32],
+}
+
+impl Work for Depthwise<'_> {
+    type Out = Vec<f32>;
+    #[inline(always)]
+    fn with<L: Lanes>(self) -> Vec<f32> {
+        let Depthwise { x, w, bias } = self;
+        let d = bias.len();
+        let (rows, taps) = (x.len() / d, w.len() / d);
+        let reach = taps / 2;
+        assert!(d.is_multiple_of(L::N));
+        let mut y = vec![0f32; rows * d];
+        for (t, y) in y.chunks_exact_mut(d).enumerate() {
+            // Tap k reads row t + k - reach.
+            let within = reach.saturating_sub(t)..taps.min(rows + reach - t);
+            for i in (0..d).step_by(L::N) {
+                let at = |of: &[f32], row: usize| unsafe { L::read(of[row * d + i..][..L::N].as_ptr()) };
+                let mut sum = at(bias, 0);
+                for k in within.clone() {
+                    sum = sum.add(at(x, t + k - reach).mul(at(w, k)));
+                }
+                unsafe { sum.write(y[i..i + L::N].as_mut_ptr()) };
             }
         }
+        y
     }
-    y
 }
 
 /// Convolution along rows, zero padded to keep the length, as one product a tap.

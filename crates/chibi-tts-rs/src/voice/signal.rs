@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 use super::config::Config;
 use super::fft::Fft;
 use crate::math::{exp, ln, sin_cos};
+use crate::simd::*;
 
 const PHASE_STEPS: i64 = 1 << 24;
 
@@ -21,96 +22,116 @@ pub fn filter(
     fft: &Fft,
     hop: usize,
     frames: usize,
-    mut cepstrum: impl FnMut(usize, &mut [f32]),
-    mut phase: Option<PhaseRows>,
+    cepstrum: impl FnMut(usize, &mut [f32]),
+    phase: Option<PhaseRows>,
 ) -> Vec<f32> {
-    let size = fft.size;
-    let half = size / 2;
-    let (mut re, mut im, mut cr, mut ci) =
-        (vec![0f32; size], vec![0f32; size], vec![0f32; size], vec![0f32; size]);
-    let mut spectra: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0f32; half + 1]);
-    let mut cepstra: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0f32; half + 1]);
-    let mut sum = vec![0f32; frames.next_multiple_of(2) * hop + size];
-    for f in (0..frames).step_by(2) {
-        let pair = f + 1 < frames;
-        take(source, fft, (f * hop) as isize - half as isize, &mut re);
-        if pair {
-            take(source, fft, ((f + 1) * hop) as isize - half as isize, &mut im);
-        } else {
-            im.fill(0.0);
-        }
-        fft.run(&mut re, &mut im);
-        cr.fill(0.0);
-        ci.fill(0.0);
-        cepstrum(f, &mut cr);
-        if pair {
-            cepstrum(f + 1, &mut ci);
-        }
-        fft.run(&mut cr, &mut ci);
-        if let Some(p) = phase.as_mut() {
-            p.fill(f);
+    widest(Filter { source, fft, hop, frames, cepstrum, phase })
+}
+
+struct Filter<'a, F> {
+    source: &'a [f32],
+    fft: &'a Fft,
+    hop: usize,
+    frames: usize,
+    cepstrum: F,
+    phase: Option<PhaseRows>,
+}
+
+impl<F: FnMut(usize, &mut [f32])> Work for Filter<'_, F> {
+    type Out = Vec<f32>;
+    #[inline(always)]
+    fn with<L: Lanes>(self) -> Vec<f32> {
+        let Filter { source, fft, hop, frames, mut cepstrum, mut phase } = self;
+        let size = fft.size;
+        let half = size / 2;
+        // The real and the imaginary parts before a transform and after it.
+        let (mut re, mut im, mut fr, mut fi) =
+            (vec![0f32; size], vec![0f32; size], vec![0f32; size], vec![0f32; size]);
+        let mut spectra: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0f32; half + 1]);
+        let mut cepstra: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0f32; half + 1]);
+        let mut sum = vec![0f32; frames.next_multiple_of(2) * hop + size];
+        for f in (0..frames).step_by(2) {
+            let pair = f + 1 < frames;
+            take(source, fft, (f * hop) as isize - half as isize, &mut re);
             if pair {
-                p.fill(f + 1);
+                take(source, fft, ((f + 1) * hop) as isize - half as isize, &mut im);
+            } else {
+                im.fill(0.0);
             }
-        }
-        // The two frames' bins 0..=half, from bins k and size - k of the transforms of both.
-        unpair(&re, &im, &mut spectra);
-        unpair(&cr, &ci, &mut cepstra);
-        for j in 0..2 {
-            if (j == 0 || pair)
-                && let Some(p) = &phase
-            {
-                for (a, p) in cepstra[2 * j + 1].iter_mut().zip(&p.rows[(f + j) % 2]) {
-                    *a += p;
+            // The two frames' bins 0..=half, from bins k and size - k of the transforms of both.
+            fft.run::<L>([&re, &im], [&mut fr, &mut fi]);
+            unpair(&fr, &fi, &mut spectra);
+            re.fill(0.0);
+            im.fill(0.0);
+            cepstrum(f, &mut re);
+            if pair {
+                cepstrum(f + 1, &mut im);
+            }
+            fft.run::<L>([&re, &im], [&mut fr, &mut fi]);
+            unpair(&fr, &fi, &mut cepstra);
+            if let Some(p) = phase.as_mut() {
+                p.fill(f);
+                if pair {
+                    p.fill(f + 1);
                 }
             }
-            let (x, y) = spectra.split_at_mut(2 * j + 1);
-            turn(
-                &mut x[2 * j][..=half],
-                &mut y[0][..=half],
-                &cepstra[2 * j][..=half],
-                &cepstra[2 * j + 1][..=half],
-            );
-            y[0][0] = 0.0;
-            y[0][half] = 0.0;
+            for j in 0..2 {
+                if (j == 0 || pair)
+                    && let Some(p) = &phase
+                {
+                    for (a, p) in cepstra[2 * j + 1].iter_mut().zip(&p.rows[(f + j) % 2]) {
+                        *a += p;
+                    }
+                }
+                let (x, y) = spectra.split_at_mut(2 * j + 1);
+                turn(
+                    &mut x[2 * j][..=half],
+                    &mut y[0][..=half],
+                    &cepstra[2 * j][..=half],
+                    &cepstra[2 * j + 1][..=half],
+                );
+                y[0][0] = 0.0;
+                y[0][half] = 0.0;
+            }
+            // The conjugate of out[0] + i out[1], and of its mirror at size - k, so that the forward transform gives the
+            // inverse one's conjugate.
+            let [p, q, r, s] = &spectra;
+            for k in 0..=half {
+                re[k] = p[k] - s[k];
+                im[k] = -q[k] - r[k];
+            }
+            for k in 1..half {
+                re[size - k] = p[k] + s[k];
+                im[size - k] = q[k] - r[k];
+            }
+            fft.run::<L>([&re, &im], [&mut fr, &mut fi]);
+            let scale = 1.0 / size as f32;
+            for ((o, v), w) in sum[f * hop..f * hop + size].iter_mut().zip(&fr).zip(&fft.window) {
+                *o += v * scale * w;
+            }
+            for ((o, v), w) in sum[(f + 1) * hop..(f + 1) * hop + size].iter_mut().zip(&fi).zip(&fft.window) {
+                *o -= v * scale * w;
+            }
         }
-        // The conjugate of out[0] + i out[1], and of its mirror at size - k, so that the forward transform gives the
-        // inverse one's conjugate.
-        let [p, q, r, s] = &spectra;
-        for k in 0..=half {
-            re[k] = p[k] - s[k];
-            im[k] = -q[k] - r[k];
+        // The squared windows over sample i, added from the first frame that reaches it.
+        let weight = |i: usize| {
+            let reaching = (i + 1).saturating_sub(size).div_ceil(hop)..(i / hop + 1).min(frames);
+            reaching.fold(0f32, |w, f| w + fft.window[i - f * hop] * fft.window[i - f * hop])
+        };
+        // The same every hop, but for the ends.
+        let inside = size.next_multiple_of(hop)..frames * hop;
+        let steady: Vec<f32> = (inside.start..inside.start + hop).map(weight).collect();
+        for n in 0..source.len() {
+            let i = n + half;
+            sum[n] = sum[i] / if inside.contains(&i) { steady[i % hop] } else { weight(i) };
         }
-        for k in 1..half {
-            re[size - k] = p[k] + s[k];
-            im[size - k] = q[k] - r[k];
-        }
-        fft.run(&mut re, &mut im);
-        let scale = 1.0 / size as f32;
-        for ((o, v), w) in sum[f * hop..f * hop + size].iter_mut().zip(&re).zip(&fft.window) {
-            *o += v * scale * w;
-        }
-        for ((o, v), w) in sum[(f + 1) * hop..(f + 1) * hop + size].iter_mut().zip(&im).zip(&fft.window) {
-            *o -= v * scale * w;
-        }
+        sum.truncate(source.len());
+        sum
     }
-    // The squared windows over sample i, added from the first frame that reaches it.
-    let weight = |i: usize| {
-        let reaching = (i + 1).saturating_sub(size).div_ceil(hop)..(i / hop + 1).min(frames);
-        reaching.fold(0f32, |w, f| w + fft.window[i - f * hop] * fft.window[i - f * hop])
-    };
-    // The same every hop, but for the ends.
-    let inside = size.next_multiple_of(hop)..frames * hop;
-    let steady: Vec<f32> = (inside.start..inside.start + hop).map(weight).collect();
-    for n in 0..source.len() {
-        let i = n + half;
-        sum[n] = sum[i] / if inside.contains(&i) { steady[i % hop] } else { weight(i) };
-    }
-    sum.truncate(source.len());
-    sum
 }
 
 /// The windowed samples from `start`, zero outside `source`.
+#[inline(always)]
 fn take(source: &[f32], fft: &Fft, start: isize, out: &mut [f32]) {
     let first = (-start).clamp(0, out.len() as isize) as usize;
     let last = (source.len() as isize - start).clamp(first as isize, out.len() as isize) as usize;
@@ -124,6 +145,7 @@ fn take(source: &[f32], fft: &Fft, start: isize, out: &mut [f32]) {
     }
 }
 
+#[inline(always)]
 fn unpair(re: &[f32], im: &[f32], out: &mut [Vec<f32>; 4]) {
     let size = re.len();
     let half = size / 2;
@@ -141,6 +163,7 @@ fn unpair(re: &[f32], im: &[f32], out: &mut [Vec<f32>; 4]) {
 }
 
 /// (x + iy) · exp(gain + i angle)
+#[inline(always)]
 fn turn(x: &mut [f32], y: &mut [f32], gain: &[f32], angle: &[f32]) {
     for (((x, y), g), t) in x.iter_mut().zip(y).zip(gain).zip(angle) {
         let gain = exp(g.clamp(-14.0, 6.0));
@@ -155,6 +178,11 @@ fn turn(x: &mut [f32], y: &mut [f32], gain: &[f32], angle: &[f32]) {
 /// model.pulse_train: a band-limited pulse train with unit power, the frequency interpolated between
 /// frames in the log domain, the phase carried across frames in 24-bit fractions of a cycle.
 pub fn pulse_train(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<f32> {
+    widest(Loops(|| pulses(f0, sample_rate, hop, limit)))
+}
+
+#[inline(always)]
+fn pulses(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<f32> {
     let frames = f0.len();
     let knots: Vec<f32> = (0..=frames).map(|i| f0[i.min(frames - 1)].max(1.0).ln()).collect();
     let two_pi = (2.0 * PI) as f32;
@@ -219,6 +247,11 @@ pub fn edge_gain(audio: &mut [f32], lead: usize, trail: usize, hop: usize) {
 /// Values `first..first + count` of standard normal noise from a small counter-based generator (not PyTorch's): value 2k and 2k + 1 from Box and Muller's
 /// transform of uniform values 2k and 2k + 1, in float32.
 pub fn gaussian(first: usize, count: usize, seed: u32) -> Vec<f32> {
+    widest(Loops(|| normal(first, count, seed)))
+}
+
+#[inline(always)]
+fn normal(first: usize, count: usize, seed: u32) -> Vec<f32> {
     let skip = first % 2;
     let base = first / 2;
     let count = count + skip;

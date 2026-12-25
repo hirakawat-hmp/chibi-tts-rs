@@ -17,6 +17,11 @@ impl Norm {
 
     /// Four rows at a time, one in each lane while the means and variances are added. The width is a multiple of 4.
     pub fn apply(&self, x: &mut [f32]) {
+        widest(Loops(|| self.rows(x)));
+    }
+
+    #[inline(always)]
+    fn rows(&self, x: &mut [f32]) {
         let width = self.weight.len();
         assert!(width.is_multiple_of(4));
         let mut quads = x.chunks_exact_mut(4 * width);
@@ -32,6 +37,7 @@ impl Norm {
         }
     }
 
+    #[inline(always)]
     fn four(&self, rows: &mut [f32]) {
         let width = self.weight.len();
         let at = |rows: &[f32], k: usize| load(rows[k..k + 4].try_into().unwrap());

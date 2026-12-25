@@ -116,6 +116,17 @@ pub trait Work {
     fn with<L: Lanes>(self) -> Self::Out;
 }
 
+/// Loops over single values, for the compiler to make vectors of.
+pub struct Loops<F>(pub F);
+
+impl<R, F: FnOnce() -> R> Work for Loops<F> {
+    type Out = R;
+    #[inline(always)]
+    fn with<L: Lanes>(self) -> R {
+        (self.0)()
+    }
+}
+
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", not(portable))))]
 #[inline(always)]
 pub fn widest<W: Work>(work: W) -> W::Out {
