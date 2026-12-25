@@ -1,0 +1,503 @@
+namespace kern
+
+// Convolutions of the frozen discriminators, written directly on channel-last data.
+// Reads the file that `py/kernel.py fixture` writes, checks every layer against PyTorch and
+// times one pass (forward and the gradient to the input, one thread).
+//
+// Blood has no unchecked loads, so the inner loops read fixed-length slices by a plain counter,
+// which lets the compiler drop the bounds checks. The kernels for 6 pixels and for 1 pixel are
+// the same code written out twice.
+
+pub struct Conv {
+    ci: u64
+    co: u64
+    kh: u64
+    kw: u64
+    sh: u64
+    sw: u64
+    ph: u64
+    pw: u64
+    h: u64
+    w: u64
+    oh: u64
+    ow: u64
+    // Forward weights `[co / 16][tap][ci][16]`, backward weights `[ci / 16][tap][co][16]`.
+    // A layer with one output (input) channel keeps `[tap][ci]` (`[tap][co]`) instead.
+    wpf: Vec<f32>
+    wpb: Vec<f32>
+    b: Vec<f32>
+}
+
+pub struct Case {
+    conv: Conv
+    x: Vec<f32>
+    y: Vec<f32>
+    dy: Vec<f32>
+    dx: Vec<f32>
+}
+
+/// Rows `ky` of the kernel that fall inside the input for the output row `oy`.
+priv fn ky_range(c: Conv, oy: u64) -> (u64, u64) {
+    let top = oy * c.sh
+    let first = if top >= c.ph { 0 } else { c.ph - top }
+    let last = if top + c.kh <= c.h + c.ph { c.kh } else { c.h + c.ph - top }
+    (first, last)
+}
+
+/// Dot product of `n` values, `n` a multiple of 8.
+@overflow(wrap)
+priv fn dot(a: [f32], b: [f32], n: u64) -> f32 {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 16 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        i += 16
+    }
+    if i < n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+    }
+    std.simd.f32x8.reduce_add(s0 + s1)
+}
+
+/// 6 neighbouring output pixels, 16 output channels at a time, on an input padded in width.
+@overflow(wrap)
+priv fn fwd6(c: Conv, xp: [f32], mut y: [f32], oy: u64, ox: u64, ky0: u64, ky1: u64) {
+    let n = c.ci
+    let step = c.sw * n
+    let wp = c.w + 2 * c.pw
+    let taps = c.kh * c.kw
+    let yb = (oy * c.ow + ox) * c.co
+    for jb in 0..c.co / 16 {
+        let b0 = std.simd.f32x8.load_slice(c.b, jb * 16)
+        let b1 = std.simd.f32x8.load_slice(c.b, jb * 16 + 8)
+        let a00 = b0
+        let a01 = b1
+        let a10 = b0
+        let a11 = b1
+        let a20 = b0
+        let a21 = b1
+        let a30 = b0
+        let a31 = b1
+        let a40 = b0
+        let a41 = b1
+        let a50 = b0
+        let a51 = b1
+        for ky in ky0..ky1 {
+            let iy = oy * c.sh + ky - c.ph
+            for kx in 0..c.kw {
+                let xb = (iy * wp + ox * c.sw + kx) * n
+                let x0: [f32] = xp[xb + 0 * step..xb + 0 * step + n]
+                let x1: [f32] = xp[xb + 1 * step..xb + 1 * step + n]
+                let x2: [f32] = xp[xb + 2 * step..xb + 2 * step + n]
+                let x3: [f32] = xp[xb + 3 * step..xb + 3 * step + n]
+                let x4: [f32] = xp[xb + 4 * step..xb + 4 * step + n]
+                let x5: [f32] = xp[xb + 5 * step..xb + 5 * step + n]
+                let wo = (jb * taps + ky * c.kw + kx) * n * 16
+                let wt: [f32] = c.wpf[wo..wo + n * 16]
+                for k in 0..n {
+                    let w0 = std.simd.f32x8.load_slice(wt, k * 16)
+                    let w1 = std.simd.f32x8.load_slice(wt, k * 16 + 8)
+                    let v0 = std.simd.f32x8.splat(x0[k])
+                    a00 = std.simd.f32x8.fma(w0, v0, a00)
+                    a01 = std.simd.f32x8.fma(w1, v0, a01)
+                    let v1 = std.simd.f32x8.splat(x1[k])
+                    a10 = std.simd.f32x8.fma(w0, v1, a10)
+                    a11 = std.simd.f32x8.fma(w1, v1, a11)
+                    let v2 = std.simd.f32x8.splat(x2[k])
+                    a20 = std.simd.f32x8.fma(w0, v2, a20)
+                    a21 = std.simd.f32x8.fma(w1, v2, a21)
+                    let v3 = std.simd.f32x8.splat(x3[k])
+                    a30 = std.simd.f32x8.fma(w0, v3, a30)
+                    a31 = std.simd.f32x8.fma(w1, v3, a31)
+                    let v4 = std.simd.f32x8.splat(x4[k])
+                    a40 = std.simd.f32x8.fma(w0, v4, a40)
+                    a41 = std.simd.f32x8.fma(w1, v4, a41)
+                    let v5 = std.simd.f32x8.splat(x5[k])
+                    a50 = std.simd.f32x8.fma(w0, v5, a50)
+                    a51 = std.simd.f32x8.fma(w1, v5, a51)
+                }
+            }
+        }
+        std.simd.f32x8.store_slice(a00, mut y, yb + 0 * c.co + jb * 16)
+        std.simd.f32x8.store_slice(a01, mut y, yb + 0 * c.co + jb * 16 + 8)
+        std.simd.f32x8.store_slice(a10, mut y, yb + 1 * c.co + jb * 16)
+        std.simd.f32x8.store_slice(a11, mut y, yb + 1 * c.co + jb * 16 + 8)
+        std.simd.f32x8.store_slice(a20, mut y, yb + 2 * c.co + jb * 16)
+        std.simd.f32x8.store_slice(a21, mut y, yb + 2 * c.co + jb * 16 + 8)
+        std.simd.f32x8.store_slice(a30, mut y, yb + 3 * c.co + jb * 16)
+        std.simd.f32x8.store_slice(a31, mut y, yb + 3 * c.co + jb * 16 + 8)
+        std.simd.f32x8.store_slice(a40, mut y, yb + 4 * c.co + jb * 16)
+        std.simd.f32x8.store_slice(a41, mut y, yb + 4 * c.co + jb * 16 + 8)
+        std.simd.f32x8.store_slice(a50, mut y, yb + 5 * c.co + jb * 16)
+        std.simd.f32x8.store_slice(a51, mut y, yb + 5 * c.co + jb * 16 + 8)
+    }
+}
+
+/// 1 neighbouring output pixels, 16 output channels at a time, on an input padded in width.
+@overflow(wrap)
+priv fn fwd1(c: Conv, xp: [f32], mut y: [f32], oy: u64, ox: u64, ky0: u64, ky1: u64) {
+    let n = c.ci
+    let step = c.sw * n
+    let wp = c.w + 2 * c.pw
+    let taps = c.kh * c.kw
+    let yb = (oy * c.ow + ox) * c.co
+    for jb in 0..c.co / 16 {
+        let b0 = std.simd.f32x8.load_slice(c.b, jb * 16)
+        let b1 = std.simd.f32x8.load_slice(c.b, jb * 16 + 8)
+        let a00 = b0
+        let a01 = b1
+        for ky in ky0..ky1 {
+            let iy = oy * c.sh + ky - c.ph
+            for kx in 0..c.kw {
+                let xb = (iy * wp + ox * c.sw + kx) * n
+                let x0: [f32] = xp[xb + 0 * step..xb + 0 * step + n]
+                let wo = (jb * taps + ky * c.kw + kx) * n * 16
+                let wt: [f32] = c.wpf[wo..wo + n * 16]
+                for k in 0..n {
+                    let w0 = std.simd.f32x8.load_slice(wt, k * 16)
+                    let w1 = std.simd.f32x8.load_slice(wt, k * 16 + 8)
+                    let v0 = std.simd.f32x8.splat(x0[k])
+                    a00 = std.simd.f32x8.fma(w0, v0, a00)
+                    a01 = std.simd.f32x8.fma(w1, v0, a01)
+                }
+            }
+        }
+        std.simd.f32x8.store_slice(a00, mut y, yb + 0 * c.co + jb * 16)
+        std.simd.f32x8.store_slice(a01, mut y, yb + 0 * c.co + jb * 16 + 8)
+    }
+}
+
+/// Adds the gradient of 6 neighbouring output pixels to the padded input, 16 input channels at a time.
+@overflow(wrap)
+priv fn bwd6(c: Conv, dy: [f32], mut dxp: [f32], oy: u64, ox: u64, ky0: u64, ky1: u64) {
+    let n = c.co
+    let step = c.sw * c.ci
+    let wp = c.w + 2 * c.pw
+    let taps = c.kh * c.kw
+    let db = (oy * c.ow + ox) * n
+    let d0: [f32] = dy[db + 0 * n..db + 0 * n + n]
+    let d1: [f32] = dy[db + 1 * n..db + 1 * n + n]
+    let d2: [f32] = dy[db + 2 * n..db + 2 * n + n]
+    let d3: [f32] = dy[db + 3 * n..db + 3 * n + n]
+    let d4: [f32] = dy[db + 4 * n..db + 4 * n + n]
+    let d5: [f32] = dy[db + 5 * n..db + 5 * n + n]
+    for ky in ky0..ky1 {
+        let iy = oy * c.sh + ky - c.ph
+        for kx in 0..c.kw {
+            let xb = (iy * wp + ox * c.sw + kx) * c.ci
+            for ib in 0..c.ci / 16 {
+                let wo = (ib * taps + ky * c.kw + kx) * n * 16
+                let wt: [f32] = c.wpb[wo..wo + n * 16]
+                let a00 = std.simd.f32x8.load_slice(dxp, xb + 0 * step + ib * 16)
+                let a01 = std.simd.f32x8.load_slice(dxp, xb + 0 * step + ib * 16 + 8)
+                let a10 = std.simd.f32x8.load_slice(dxp, xb + 1 * step + ib * 16)
+                let a11 = std.simd.f32x8.load_slice(dxp, xb + 1 * step + ib * 16 + 8)
+                let a20 = std.simd.f32x8.load_slice(dxp, xb + 2 * step + ib * 16)
+                let a21 = std.simd.f32x8.load_slice(dxp, xb + 2 * step + ib * 16 + 8)
+                let a30 = std.simd.f32x8.load_slice(dxp, xb + 3 * step + ib * 16)
+                let a31 = std.simd.f32x8.load_slice(dxp, xb + 3 * step + ib * 16 + 8)
+                let a40 = std.simd.f32x8.load_slice(dxp, xb + 4 * step + ib * 16)
+                let a41 = std.simd.f32x8.load_slice(dxp, xb + 4 * step + ib * 16 + 8)
+                let a50 = std.simd.f32x8.load_slice(dxp, xb + 5 * step + ib * 16)
+                let a51 = std.simd.f32x8.load_slice(dxp, xb + 5 * step + ib * 16 + 8)
+                for k in 0..n {
+                    let w0 = std.simd.f32x8.load_slice(wt, k * 16)
+                    let w1 = std.simd.f32x8.load_slice(wt, k * 16 + 8)
+                    let v0 = std.simd.f32x8.splat(d0[k])
+                    a00 = std.simd.f32x8.fma(w0, v0, a00)
+                    a01 = std.simd.f32x8.fma(w1, v0, a01)
+                    let v1 = std.simd.f32x8.splat(d1[k])
+                    a10 = std.simd.f32x8.fma(w0, v1, a10)
+                    a11 = std.simd.f32x8.fma(w1, v1, a11)
+                    let v2 = std.simd.f32x8.splat(d2[k])
+                    a20 = std.simd.f32x8.fma(w0, v2, a20)
+                    a21 = std.simd.f32x8.fma(w1, v2, a21)
+                    let v3 = std.simd.f32x8.splat(d3[k])
+                    a30 = std.simd.f32x8.fma(w0, v3, a30)
+                    a31 = std.simd.f32x8.fma(w1, v3, a31)
+                    let v4 = std.simd.f32x8.splat(d4[k])
+                    a40 = std.simd.f32x8.fma(w0, v4, a40)
+                    a41 = std.simd.f32x8.fma(w1, v4, a41)
+                    let v5 = std.simd.f32x8.splat(d5[k])
+                    a50 = std.simd.f32x8.fma(w0, v5, a50)
+                    a51 = std.simd.f32x8.fma(w1, v5, a51)
+                }
+                std.simd.f32x8.store_slice(a00, mut dxp, xb + 0 * step + ib * 16)
+                std.simd.f32x8.store_slice(a01, mut dxp, xb + 0 * step + ib * 16 + 8)
+                std.simd.f32x8.store_slice(a10, mut dxp, xb + 1 * step + ib * 16)
+                std.simd.f32x8.store_slice(a11, mut dxp, xb + 1 * step + ib * 16 + 8)
+                std.simd.f32x8.store_slice(a20, mut dxp, xb + 2 * step + ib * 16)
+                std.simd.f32x8.store_slice(a21, mut dxp, xb + 2 * step + ib * 16 + 8)
+                std.simd.f32x8.store_slice(a30, mut dxp, xb + 3 * step + ib * 16)
+                std.simd.f32x8.store_slice(a31, mut dxp, xb + 3 * step + ib * 16 + 8)
+                std.simd.f32x8.store_slice(a40, mut dxp, xb + 4 * step + ib * 16)
+                std.simd.f32x8.store_slice(a41, mut dxp, xb + 4 * step + ib * 16 + 8)
+                std.simd.f32x8.store_slice(a50, mut dxp, xb + 5 * step + ib * 16)
+                std.simd.f32x8.store_slice(a51, mut dxp, xb + 5 * step + ib * 16 + 8)
+            }
+        }
+    }
+}
+
+/// Adds the gradient of 1 neighbouring output pixels to the padded input, 16 input channels at a time.
+@overflow(wrap)
+priv fn bwd1(c: Conv, dy: [f32], mut dxp: [f32], oy: u64, ox: u64, ky0: u64, ky1: u64) {
+    let n = c.co
+    let step = c.sw * c.ci
+    let wp = c.w + 2 * c.pw
+    let taps = c.kh * c.kw
+    let db = (oy * c.ow + ox) * n
+    let d0: [f32] = dy[db + 0 * n..db + 0 * n + n]
+    for ky in ky0..ky1 {
+        let iy = oy * c.sh + ky - c.ph
+        for kx in 0..c.kw {
+            let xb = (iy * wp + ox * c.sw + kx) * c.ci
+            for ib in 0..c.ci / 16 {
+                let wo = (ib * taps + ky * c.kw + kx) * n * 16
+                let wt: [f32] = c.wpb[wo..wo + n * 16]
+                let a00 = std.simd.f32x8.load_slice(dxp, xb + 0 * step + ib * 16)
+                let a01 = std.simd.f32x8.load_slice(dxp, xb + 0 * step + ib * 16 + 8)
+                for k in 0..n {
+                    let w0 = std.simd.f32x8.load_slice(wt, k * 16)
+                    let w1 = std.simd.f32x8.load_slice(wt, k * 16 + 8)
+                    let v0 = std.simd.f32x8.splat(d0[k])
+                    a00 = std.simd.f32x8.fma(w0, v0, a00)
+                    a01 = std.simd.f32x8.fma(w1, v0, a01)
+                }
+                std.simd.f32x8.store_slice(a00, mut dxp, xb + 0 * step + ib * 16)
+                std.simd.f32x8.store_slice(a01, mut dxp, xb + 0 * step + ib * 16 + 8)
+            }
+        }
+    }
+}
+
+/// A layer with one output channel: a dot product over the input channels for each tap.
+@overflow(wrap)
+priv fn fwd_single(c: Conv, xp: [f32], mut y: [f32]) {
+    let wp = c.w + 2 * c.pw
+    for oy in 0..c.oh {
+        let (ky0, ky1) = ky_range(c, oy)
+        for ox in 0..c.ow {
+            let acc: f32 = c.b[0]
+            for ky in ky0..ky1 {
+                let iy = oy * c.sh + ky - c.ph
+                for kx in 0..c.kw {
+                    let xb = (iy * wp + ox * c.sw + kx) * c.ci
+                    let wo = (ky * c.kw + kx) * c.ci
+                    acc += dot(xp[xb..xb + c.ci], c.wpf[wo..wo + c.ci], c.ci)
+                }
+            }
+            y[oy * c.ow + ox] = acc
+        }
+    }
+}
+
+/// Copies the input into a buffer with `pw` zero pixels on both sides of every row.
+@overflow(wrap)
+priv fn pad(c: Conv, x: [f32], mut xp: [f32]) {
+    let row = c.w * c.ci
+    let wide = (c.w + 2 * c.pw) * c.ci
+    for iy in 0..c.h {
+        let to = iy * wide + c.pw * c.ci
+        let from: [f32] = x[iy * row..iy * row + row]
+        for i in 0..row { xp[to + i] = from[i] }
+    }
+}
+
+pub fn forward(c: Conv, x: [f32], mut xp: [f32], mut y: [f32]) {
+    pad(c, x, mut xp)
+    if c.co == 1 {
+        fwd_single(c, xp, mut y)
+        return
+    }
+    for oy in 0..c.oh {
+        let (ky0, ky1) = ky_range(c, oy)
+        if c.ow < 6 {
+            for ox in 0..c.ow { fwd1(c, xp, mut y, oy, ox, ky0, ky1) }
+        } else {
+            let ox: u64 = 0
+            while ox + 6 <= c.ow {
+                fwd6(c, xp, mut y, oy, ox, ky0, ky1)
+                ox += 6
+            }
+            // The last block overlaps the one before it: the pixels are simply computed twice.
+            if ox < c.ow { fwd6(c, xp, mut y, oy, c.ow - 6, ky0, ky1) }
+        }
+    }
+}
+
+/// A layer with one input channel: a dot product over the output channels for each tap.
+@overflow(wrap)
+priv fn bwd_single(c: Conv, dy: [f32], mut dxp: [f32]) {
+    let wp = c.w + 2 * c.pw
+    for oy in 0..c.oh {
+        let (ky0, ky1) = ky_range(c, oy)
+        for ox in 0..c.ow {
+            let db = (oy * c.ow + ox) * c.co
+            for ky in ky0..ky1 {
+                let iy = oy * c.sh + ky - c.ph
+                for kx in 0..c.kw {
+                    let wo = (ky * c.kw + kx) * c.co
+                    dxp[iy * wp + ox * c.sw + kx] += dot(dy[db..db + c.co], c.wpb[wo..wo + c.co], c.co)
+                }
+            }
+        }
+    }
+}
+
+pub fn backward(c: Conv, dy: [f32], mut dxp: [f32], mut dx: [f32]) {
+    for i in 0..dxp.len() { dxp[i] = 0.0 }
+    if c.ci == 1 {
+        bwd_single(c, dy, mut dxp)
+    } else {
+        for oy in 0..c.oh {
+            let (ky0, ky1) = ky_range(c, oy)
+            let ox: u64 = 0
+            while ox + 6 <= c.ow {
+                bwd6(c, dy, mut dxp, oy, ox, ky0, ky1)
+                ox += 6
+            }
+            while ox < c.ow {
+                bwd1(c, dy, mut dxp, oy, ox, ky0, ky1)
+                ox += 1
+            }
+        }
+    }
+    let row = c.w * c.ci
+    let wide = (c.w + 2 * c.pw) * c.ci
+    for iy in 0..c.h {
+        let from = iy * wide + c.pw * c.ci
+        let wide_row: [f32] = dxp[from..from + row]
+        for i in 0..row { dx[iy * row + i] = wide_row[i] }
+    }
+}
+
+// ---------------------------------------------------------------- the file
+
+priv fn int(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(bytes, at).to_u64()
+}
+
+priv fn float(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+}
+
+/// Reads `[c][h][w]` floats (channel first) and returns them channel last: `[h][w][c]`, or
+/// `[w][h][c]` when `swap` is set.
+priv fn planes(bytes: [u8], at: u64, c: u64, h: u64, w: u64, swap: bool) -> Vec<f32> {
+    let out = Vec.filled<f32>(c * h * w, 0.0)
+    for k in 0..c {
+        for iy in 0..h {
+            for ix in 0..w {
+                let to = if swap { ix * h + iy } else { iy * w + ix }
+                out[to * c + k] = float(bytes, at + 4 * ((k * h + iy) * w + ix))
+            }
+        }
+    }
+    out
+}
+
+priv fn read(bytes: [u8]) -> Vec<Case> {
+    let cases: Vec<Case> = []
+    let count = int(bytes, 4)
+    let at: u64 = 8
+    for _ in 0..count {
+        let ci = int(bytes, at)
+        let co = int(bytes, at + 4)
+        let kh = int(bytes, at + 8)
+        let kw = int(bytes, at + 12)
+        let sh = int(bytes, at + 16)
+        let sw = int(bytes, at + 20)
+        let ph = int(bytes, at + 24)
+        let pw = int(bytes, at + 28)
+        let h = int(bytes, at + 32)
+        let w = int(bytes, at + 36)
+        at += 40
+        let oh = (h + 2 * ph - kh) / sh + 1
+        let ow = (w + 2 * pw - kw) / sw + 1
+        let taps = kh * kw
+        // The period discriminators are a few samples wide and thousands tall. The kernels run
+        // along the width, so those layers are stored with the two axes swapped.
+        let swap = kw == 1 && w < 16
+        let x = planes(bytes, at, ci, h, w, swap)
+        at += 4 * ci * h * w
+        let wpf = Vec.filled<f32>(if co == 1 { taps * ci } else { taps * ci * co }, 0.0)
+        let wpb = Vec.filled<f32>(if ci == 1 { taps * co } else { taps * ci * co }, 0.0)
+        for o in 0..co {
+            for i in 0..ci {
+                for t in 0..taps {
+                    let v = float(bytes, at + 4 * ((o * ci + i) * taps + t))
+                    if co == 1 { wpf[t * ci + i] = v } else { wpf[(((o / 16) * taps + t) * ci + i) * 16 + o % 16] = v }
+                    if ci == 1 { wpb[t * co + o] = v } else { wpb[(((i / 16) * taps + t) * co + o) * 16 + i % 16] = v }
+                }
+            }
+        }
+        at += 4 * taps * ci * co
+        let b = Vec.filled<f32>(co, 0.0)
+        for o in 0..co {
+            b[o] = float(bytes, at + 4 * o)
+        }
+        at += 4 * co
+        let y = planes(bytes, at, co, oh, ow, swap)
+        at += 4 * co * oh * ow
+        let dy = planes(bytes, at, co, oh, ow, swap)
+        at += 4 * co * oh * ow
+        let dx = planes(bytes, at, ci, h, w, swap)
+        at += 4 * ci * h * w
+        let conv = if swap {
+            Conv { ci, co, kh: kw, kw: kh, sh: sw, sw: sh, ph: pw, pw: ph, h: w, w: h, oh: ow, ow: oh, wpf, wpb, b }
+        } else {
+            Conv { ci, co, kh, kw, sh, sw, ph, pw, h, w, oh, ow, wpf, wpb, b }
+        }
+        cases.push(Case { conv, x, y, dy, dx })
+    }
+    cases
+}
+
+/// Size of the difference divided by the size of the expected values.
+priv fn error(got: [f32], want: [f32]) -> f64 {
+    let diff: f64 = 0.0
+    let norm: f64 = 0.0
+    for i in 0..want.len() {
+        let d = (got[i] - want[i]).to_f64()
+        diff += d * d
+        norm += want[i].to_f64() * want[i].to_f64()
+    }
+    (diff / std.num.max(norm, 1.0e-30)).sqrt()
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let path = if args.len() > 0 { args[0].clone() } else { "../fx/kernel.bin" }
+    let bytes = std.sys.Fs.read(path) catch { _ => { std.sys.Stdio.eprintln("cannot read $path"); return 1 } }
+    let cases = read(bytes)
+    let reps: u64 = 15
+    let worst: f64 = 0.0
+    let times: Vec<u64> = []
+    let ys: Vec<Vec<f32>> = []
+    let dxs: Vec<Vec<f32>> = []
+    let xps: Vec<Vec<f32>> = []
+    for k in 0..cases.len() {
+        let c = cases[k].conv
+        ys.push(Vec.filled<f32>(cases[k].y.len(), 0.0))
+        dxs.push(Vec.filled<f32>(cases[k].dx.len(), 0.0))
+        xps.push(Vec.filled<f32>(c.h * (c.w + 2 * c.pw) * c.ci, 0.0))
+    }
+    for rep in 0..reps + 2 {
+        let start = std.perf.now_ns()
+        for k in 0..cases.len() {
+            forward(cases[k].conv, cases[k].x, mut xps[k], mut ys[k])
+            if rep == 0 { worst = std.num.max(worst, error(ys[k], cases[k].y)) }
+            backward(cases[k].conv, cases[k].dy, mut xps[k], mut dxs[k])
+            if rep == 0 { worst = std.num.max(worst, error(dxs[k], cases[k].dx)) }
+        }
+        if rep >= 2 { times.push(std.perf.now_ns() - start) }
+    }
+    times.sort()
+    let best_s = times[0].to_f64() / 1.0e9
+    let median_s = times[times.len() / 2].to_f64() / 1.0e9
+    std.sys.Stdio.write_out("{\"what\": \"kernel\", \"impl\": \"blood\", \"threads\": 1, \"layers\": ${cases.len()}, \"error\": $worst, \"best_s\": $best_s, \"median_s\": $median_s}\n") catch { _ => () }
+    if worst < 1.0e-4 { 0 } else { 1 }
+}

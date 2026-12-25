@@ -1,0 +1,5 @@
+Package {
+    name: "kern"
+    version: "0.1.0"
+    entry: "kern.main"
+}

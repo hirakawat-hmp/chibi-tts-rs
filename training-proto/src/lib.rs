@@ -8,6 +8,7 @@
 pub mod block;
 pub mod conv;
 pub mod critics;
+pub mod direct;
 pub mod fixture;
 #[cfg(feature = "gpu")]
 pub mod gpu;
