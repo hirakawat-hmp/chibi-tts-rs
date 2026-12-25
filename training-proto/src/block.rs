@@ -287,12 +287,18 @@ impl Block {
         let speeds: Vec<f32> = (0..half).map(|i| 10000f32.powf(i as f32 / half as f32)).collect();
         let angles = (0..t).flat_map(|p| speeds.iter().map(move |s| p as f32 / s));
         let (sin, cos) = angles.map(f32::sin_cos).unzip();
+        // 層どうしは独立で、並べ替えの量は行列の大きさで決まる。
+        let layer = |l: &Linear| l.prepare(self.simd);
+        let ((qkv, out), (expand, project)) = rayon::join(
+            || rayon::join(|| layer(&self.qkv), || layer(&self.out)),
+            || rayon::join(|| layer(&self.expand), || layer(&self.project)),
+        );
         let sums = |n: &Norm| (add(&n.w, &n.dw), add(&n.bias, &n.d));
         Prepared {
-            qkv: self.qkv.prepare(self.simd),
-            out: self.out.prepare(self.simd),
-            expand: self.expand.prepare(self.simd),
-            project: self.project.prepare(self.simd),
+            qkv,
+            out,
+            expand,
+            project,
             norm1: sums(&self.norm1),
             norm2: sums(&self.norm2),
             depthwise_shift: add(&self.depthwise_bias, &self.depthwise_d),
@@ -425,10 +431,11 @@ impl Block {
             // Σ dp ⊙ p は、o = p v なので、行ごとの d_o と o の内積に等しい。
             let dot = |(d, o): (&[f32], &[f32])| d.iter().zip(o).map(|(d, o)| d * o).sum::<f32>();
             let dots: Vec<f32> = w.d_o.chunks_exact(width).zip(head.o.chunks_exact(width)).map(dot).collect();
-            mul(simd, columns(&head.p, wide), plain(&w.d_o, width), &[], &mut w.d_v, (t, t, width));
             w.packed.fill(&head.v, (width, t), simd.lanes(), |i, r| r * width + i);
             mul(simd, rows(&w.d_o, width), w.packed.right(), &[], &mut w.d_p, (t, width, wide));
             softmax_back(simd, &mut w.d_p, &head.p, wide, &dots);
+            // 列の向きに読むので、上で `p` を行の順に読んでキャッシュに載せてから計算する。
+            mul(simd, columns(&head.p, wide), plain(&w.d_o, width), &[], &mut w.d_v, (t, t, width));
             mul(simd, rows(&w.d_p, wide), plain(&head.k, width), &[], &mut w.d_q, (t, t, width));
             // q には、順伝播で scale を掛けてある。
             mul(simd, columns(&w.d_p, wide), plain(&head.q, width), &[], &mut w.d_k, (t, t, width));
