@@ -1,14 +1,84 @@
-//! 2次元の畳み込み(CPU)、並べ直しなし。データはチャンネルを最後に置き(`[h][w][c]`)、入力は横に詰め物をしてから渡す。
+//! 2次元の畳み込み(CPU)、並べ直しなし。
 //!
-//! 内側の計算は順伝播も逆伝播も同じ形で、「16チャンネルぶんの重み × 画素ごとの値」を `P` 画素ぶんまとめて足し込む。
-//! 重みは、その順に読めるように並べ替えておく。AVX-512、AVX2、NEON で同じコードを使い、違うのはレジスタの幅と
-//! まとめる画素の数だけ。
+//! データはチャンネルを最後に置き、左右に `PAD` 画素の 0 を付けて持つ([`Plane`])。順伝播と、入力への逆伝播は、
+//! どちらも「出力の1画素 = 入力の画素 × タップごとの重み、の和」の形に書ける(逆伝播は、出力側と入力側の役を
+//! 入れ替え、歩幅の余りごとにタップを分ける)。そこで1つの [`Op`] で両方を計算する。途中結果は、全タップぶんを
+//! 足し終わるまでレジスタに置いたままにできる。
+//!
+//! AVX-512、AVX2、NEON で同じコードを使い、違うのはレジスタの幅と、まとめる画素とチャンネルの数だけ。
 
 use crate::conv::Conv;
 
-const LANES: usize = 16;
+/// 左右に付ける 0 の画素の数。
+pub const PAD: usize = 4;
 
-/// SIMD のレジスタ1本ぶんの f32。`N` 本で 16 個になる。
+/// 高さ `h`、幅 `w` の画面の、余白つきの並び `[h][PAD + w + PAD][c]`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plane {
+    pub h: usize,
+    pub w: usize,
+    pub c: usize,
+}
+
+impl Plane {
+    /// 1行の長さ(f32 の数)。
+    pub fn row(&self) -> usize {
+        (self.w + 2 * PAD) * self.c
+    }
+
+    pub fn len(&self) -> usize {
+        self.h * self.row()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 行 `y` の、余白を除いた範囲。
+    pub fn inner(&self, y: usize) -> std::ops::Range<usize> {
+        let at = y * self.row() + PAD * self.c;
+        at..at + self.w * self.c
+    }
+}
+
+/// 使う命令。[`Simd::best`] で、この CPU で一番速いものを選ぶ。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Simd {
+    Avx512,
+    Avx2,
+    Neon,
+    Scalar,
+}
+
+impl Simd {
+    pub fn best() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx512f") {
+                return Self::Avx512;
+            }
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return Self::Avx2;
+            }
+        }
+        if cfg!(target_arch = "aarch64") { Self::Neon } else { Self::Scalar }
+    }
+
+    /// この CPU で使えるか。
+    pub fn available(self) -> bool {
+        match Self::best() {
+            Self::Avx512 => self != Self::Neon,
+            best => self == best || self == Self::Scalar,
+        }
+    }
+
+    /// まとめて計算するチャンネルの数。
+    fn lanes(self) -> usize {
+        if self == Self::Avx512 { 32 } else { 16 }
+    }
+}
+
+/// SIMD のレジスタ1本ぶんの f32。
 trait Lane: Copy {
     /// # Safety
     /// `p` から1本ぶんが読めること。この命令のある CPU で呼ぶこと。
@@ -23,6 +93,10 @@ trait Lane: Copy {
     /// # Safety
     /// この命令のある CPU で呼ぶこと。
     unsafe fn add_mul(self, a: Self, b: Self) -> Self;
+    /// 全部の要素の和。
+    /// # Safety
+    /// この命令のある CPU で呼ぶこと。
+    unsafe fn sum(self) -> f32;
     /// 1本に入る数。
     const WIDTH: usize;
 }
@@ -49,6 +123,10 @@ mod x86 {
         unsafe fn add_mul(self, a: Self, b: Self) -> Self {
             unsafe { _mm512_fmadd_ps(a, b, self) }
         }
+        #[inline(always)]
+        unsafe fn sum(self) -> f32 {
+            unsafe { _mm512_reduce_add_ps(self) }
+        }
     }
 
     impl super::Lane for __m256 {
@@ -68,6 +146,11 @@ mod x86 {
         #[inline(always)]
         unsafe fn add_mul(self, a: Self, b: Self) -> Self {
             unsafe { _mm256_fmadd_ps(a, b, self) }
+        }
+        #[inline(always)]
+        unsafe fn sum(self) -> f32 {
+            let v: [f32; 8] = unsafe { std::mem::transmute(self) };
+            v.iter().sum()
         }
     }
 }
@@ -94,6 +177,10 @@ mod arm {
         unsafe fn add_mul(self, a: Self, b: Self) -> Self {
             unsafe { vfmaq_f32(self, a, b) }
         }
+        #[inline(always)]
+        unsafe fn sum(self) -> f32 {
+            unsafe { vaddvq_f32(self) }
+        }
     }
 }
 
@@ -116,130 +203,349 @@ impl Lane for f32 {
     unsafe fn add_mul(self, a: Self, b: Self) -> Self {
         self + a * b
     }
+    #[inline(always)]
+    unsafe fn sum(self) -> f32 {
+        self
+    }
 }
 
-/// `P` 画素 × 16チャンネルの途中結果。`N` は 16 チャンネルに要るレジスタの本数。
-type Acc<V, const P: usize, const N: usize> = [[V; N]; P];
+/// 入力側のタップ1つ。重みの番号と、最初の画素が読む位置。
+type Tap = (usize, usize);
 
-/// `acc[p] += w[k] * s[p][k]` を `k = 0..n` で。`w` は `[n][16]`、`s[p]` は `n` 個。
+/// `P` 画素 × `N` 本ぶんのチャンネルを、全タップにわたって足し込む。
 ///
 /// # Safety
-/// `w` から `n * 16` 個、各 `s[p]` から `n` 個が読めること。`V` の命令のある CPU で呼ぶこと。
+/// `V` の命令のある CPU で呼ぶこと。`w` から `タップの番号 × n × lanes` の先に `n × lanes` 個、`x` から
+/// `読む位置 + p × step` の先に `n` 個、`y` から `p × jump` の先に `lanes` 個があること(`lanes = N × V::WIDTH`)。
 #[inline(always)]
-unsafe fn block<V: Lane, const P: usize, const N: usize>(
+#[allow(clippy::too_many_arguments)]
+unsafe fn tile<V: Lane, const P: usize, const N: usize>(
     w: *const f32,
     n: usize,
-    s: [*const f32; P],
-    mut acc: Acc<V, P, N>,
-) -> Acc<V, P, N> {
-    for k in 0..n {
-        // SAFETY: 呼び出し側の約束どおり、範囲の中。
-        unsafe {
-            let wk: [V; N] = std::array::from_fn(|r| V::load(w.add(k * LANES + r * V::WIDTH)));
-            for p in 0..P {
-                let v = V::splat(*s[p].add(k));
-                for r in 0..N {
-                    acc[p][r] = acc[p][r].add_mul(wk[r], v);
+    taps: &[Tap],
+    x: *const f32,
+    step: usize,
+    bias: &[V; N],
+    y: *mut f32,
+    jump: usize,
+) {
+    let lanes = N * V::WIDTH;
+    let mut acc = [*bias; P];
+    // SAFETY: 範囲は呼び出し側の約束どおり。
+    unsafe {
+        for &(tap, from) in taps {
+            let mut w = w.add(tap * n * lanes);
+            let mut x = x.add(from);
+            for _ in 0..n {
+                let wk: [V; N] = std::array::from_fn(|r| V::load(w.add(r * V::WIDTH)));
+                for (p, a) in acc.iter_mut().enumerate() {
+                    let v = V::splat(*x.add(p * step));
+                    for r in 0..N {
+                        a[r] = a[r].add_mul(wk[r], v);
+                    }
+                }
+                w = w.add(lanes);
+                x = x.add(1);
+            }
+        }
+        for (p, a) in acc.iter().enumerate() {
+            for (r, v) in a.iter().enumerate() {
+                v.store(y.add(p * jump + r * V::WIDTH));
+            }
+        }
+    }
+}
+
+/// 出力が1チャンネルのとき。`P` 画素ぶんの内積。
+///
+/// # Safety
+/// [`tile`] と同じ(`lanes` は 1、`n` は `V::WIDTH` の倍数)。
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dots<V: Lane, const P: usize>(
+    w: *const f32,
+    n: usize,
+    taps: &[Tap],
+    x: *const f32,
+    step: usize,
+    bias: f32,
+    y: *mut f32,
+    jump: usize,
+) {
+    // SAFETY: 範囲は呼び出し側の約束どおり。
+    unsafe {
+        let mut acc = [V::splat(0.0); P];
+        for &(tap, from) in taps {
+            for k in (0..n).step_by(V::WIDTH) {
+                let wk = V::load(w.add(tap * n + k));
+                for (p, a) in acc.iter_mut().enumerate() {
+                    *a = a.add_mul(wk, V::load(x.add(from + p * step + k)));
+                }
+            }
+        }
+        for (p, a) in acc.iter().enumerate() {
+            *y.add(p * jump) = bias + a.sum();
+        }
+    }
+}
+
+/// 出力の画素の並び。歩幅のある逆伝播では、歩幅の余りごとに1つ。
+struct Phase {
+    /// 最初の画素。
+    first: usize,
+    /// 横のタップの番号と、最初の画素が読む入力の画素(余白を含めて数える)。
+    taps: Vec<Tap>,
+}
+
+/// 順伝播か逆伝播の、片方。
+struct Op {
+    /// 入力と出力のチャンネル。
+    ni: usize,
+    no: usize,
+    /// 縦と横のタップの数。
+    kernel: (usize, usize),
+    /// まとめて求める出力のチャンネルの数。出力が1チャンネルなら 1。
+    lanes: usize,
+    /// `[no / lanes][縦のタップ][横のタップ][ni][lanes]`。
+    w: Vec<f32>,
+    /// 出力に足す値。`[no]`。
+    bias: Vec<f32>,
+    phases: Vec<Phase>,
+    /// 同じ `Phase` の中で次の画素へ進むとき、入力と出力が進む画素の数。
+    step: usize,
+    jump: usize,
+}
+
+impl Op {
+    /// 出力の行 `oy` の、`block` 番目のチャンネルのかたまりを求める。`rows` は、縦のタップの番号と入力の行。
+    ///
+    /// # Safety
+    /// `V` の命令のある CPU で呼ぶこと。
+    #[inline(always)]
+    unsafe fn row<V: Lane, const N: usize>(
+        &self,
+        block: usize,
+        rows: &[Tap],
+        (x, xs): (&[f32], Plane),
+        (y, ys): (&mut [f32], Plane),
+        oy: usize,
+        taps: &mut Vec<Tap>,
+    ) {
+        let (ni, no, lanes) = (self.ni, self.no, self.lanes);
+        assert!(x.len() == xs.len() && y.len() == ys.len() && xs.c == ni && ys.c == no && oy < ys.h);
+        assert!(rows.iter().all(|&(ky, iy)| ky < self.kernel.0 && iy < xs.h));
+        let size = self.kernel.0 * self.kernel.1 * ni * lanes;
+        let w = self.w[block * size..][..size].as_ptr();
+        for phase in self.phases.iter().filter(|p| p.first < ys.w) {
+            let count = (ys.w - phase.first).div_ceil(self.jump);
+            taps.clear();
+            for &(ky, iy) in rows {
+                for &(kx, ix) in &phase.taps {
+                    assert!(ix + (count - 1) * self.step < xs.w + 2 * PAD, "余白が足りません");
+                    taps.push((ky * self.kernel.1 + kx, iy * xs.row() + ix * ni));
+                }
+            }
+            let (step, jump) = (self.step * ni, self.jump * no);
+            // SAFETY: 重みの番号はタップの数未満、読む画素は行の余白の中、書く画素は行の余白を除いた範囲に
+            // あることを、上で確かめた。
+            unsafe {
+                let (x, y) = (x.as_ptr(), y.as_mut_ptr());
+                let y = y.add(ys.inner(oy).start + phase.first * no + block * lanes);
+                let mut at = 0;
+                if no == 1 {
+                    while at + 8 <= count {
+                        dots::<V, 8>(
+                            w,
+                            ni,
+                            taps,
+                            x.add(at * step),
+                            step,
+                            self.bias[0],
+                            y.add(at * jump),
+                            jump,
+                        );
+                        at += 8;
+                    }
+                    while at < count {
+                        dots::<V, 1>(
+                            w,
+                            ni,
+                            taps,
+                            x.add(at * step),
+                            step,
+                            self.bias[0],
+                            y.add(at * jump),
+                            jump,
+                        );
+                        at += 1;
+                    }
+                    continue;
+                }
+                let bias = self.bias[block * lanes..][..lanes].as_ptr();
+                let bias: [V; N] = std::array::from_fn(|r| V::load(bias.add(r * V::WIDTH)));
+                // 端数が残らないように、ほぼ同じ大きさに分ける。
+                let parts = count.div_ceil(if V::WIDTH == 16 { 14 } else { 6 });
+                for part in 0..parts {
+                    let size = (count - at).div_ceil(parts - part);
+                    let (x, y) = (x.add(at * step), y.add(at * jump));
+                    macro_rules! tiles {
+                        ($($p:literal)*) => {
+                            match size {
+                                $($p => tile::<V, $p, N>(w, ni, taps, x, step, &bias, y, jump),)*
+                                _ => unreachable!(),
+                            }
+                        };
+                    }
+                    if V::WIDTH == 16 {
+                        tiles!(1 2 3 4 5 6 7 8 9 10 11 12 13 14);
+                    } else {
+                        tiles!(1 2 3 4 5 6);
+                    }
+                    at += size;
                 }
             }
         }
     }
-    acc
-}
 
-/// 16チャンネルぶんを読む。
-///
-/// # Safety
-/// `p` から 16 個が読めること。`V` の命令のある CPU で呼ぶこと。
-#[inline(always)]
-unsafe fn load16<V: Lane, const N: usize>(p: *const f32) -> [V; N] {
-    std::array::from_fn(|r| unsafe { V::load(p.add(r * V::WIDTH)) })
-}
-
-/// 16チャンネルぶんを書く。
-///
-/// # Safety
-/// `p` に 16 個が書けること。`V` の命令のある CPU で呼ぶこと。
-#[inline(always)]
-unsafe fn store16<V: Lane, const N: usize>(a: [V; N], p: *mut f32) {
-    for (r, v) in a.into_iter().enumerate() {
-        unsafe { v.store(p.add(r * V::WIDTH)) }
-    }
-}
-
-/// 内積。
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0.0f32; LANES];
-    let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    let mut rest: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
-    for (x, y) in ca.zip(cb) {
-        for l in 0..LANES {
-            acc[l] += x[l] * y[l];
+    /// 全体を求める。`rows(oy, ky)` は、出力の行 `oy` に縦のタップ `ky` が効くなら、その入力の行。
+    ///
+    /// # Safety
+    /// `V` の命令のある CPU で呼ぶこと。
+    #[inline(always)]
+    unsafe fn run<V: Lane, const N: usize>(
+        &self,
+        rows: impl Fn(usize, usize) -> Option<usize>,
+        x: (&[f32], Plane),
+        (y, ys): (&mut [f32], Plane),
+    ) {
+        assert!(self.lanes == if self.no == 1 { 1 } else { N * V::WIDTH });
+        let (mut list, mut taps) = (Vec::new(), Vec::new());
+        for block in 0..self.no / self.lanes {
+            for oy in 0..ys.h {
+                list.clear();
+                list.extend((0..self.kernel.0).filter_map(|ky| Some((ky, rows(oy, ky)?))));
+                // SAFETY: 呼び出し側の約束どおり。
+                unsafe { self.row::<V, N>(block, &list, x, (y, ys), oy, &mut taps) };
+            }
         }
     }
-    for v in acc {
-        rest += v;
-    }
-    rest
 }
 
+/// 畳み込み1層。
 pub struct Direct {
     pub ci: usize,
     pub co: usize,
-    pub kernel: (usize, usize),
-    pub stride: (usize, usize),
-    pub pad: (usize, usize),
     /// 縦と横を入れ替えて持っているか。データも `[w][h][c]` の順で渡す。
     pub swapped: bool,
-    /// 順伝播用 `[co / 16][タップ][ci][16]`。出力が1チャンネルの層は `[タップ][ci]`。
-    wf: Vec<f32>,
-    /// 逆伝播用 `[ci / 16][タップ][co][16]`。入力が1チャンネルの層は `[タップ][co]`。
-    wb: Vec<f32>,
-    b: Vec<f32>,
+    kernel: (usize, usize),
+    stride: (usize, usize),
+    pad: (usize, usize),
+    simd: Simd,
+    fwd: Op,
+    bwd: Op,
+}
+
+/// `Op::run` を、その CPU の命令を使ってよい関数の中で呼ぶ。
+macro_rules! with_simd {
+    ($simd:expr, $op:expr, $rows:expr, $x:expr, $y:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx512f")]
+            unsafe fn avx512(
+                op: &Op,
+                f: impl Fn(usize, usize) -> Option<usize>,
+                x: (&[f32], Plane),
+                y: (&mut [f32], Plane),
+            ) {
+                unsafe { op.run::<std::arch::x86_64::__m512, 2>(f, x, y) }
+            }
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn avx2(
+                op: &Op,
+                f: impl Fn(usize, usize) -> Option<usize>,
+                x: (&[f32], Plane),
+                y: (&mut [f32], Plane),
+            ) {
+                unsafe { op.run::<std::arch::x86_64::__m256, 2>(f, x, y) }
+            }
+            // SAFETY: `Direct::new` で、この CPU にある命令だけを選んでいる。
+            match $simd {
+                Simd::Avx512 => return unsafe { avx512($op, $rows, $x, $y) },
+                Simd::Avx2 => return unsafe { avx2($op, $rows, $x, $y) },
+                _ => {}
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if $simd == Simd::Neon {
+            // SAFETY: NEON は aarch64 に必ずある。
+            return unsafe { $op.run::<std::arch::aarch64::float32x4_t, 4>($rows, $x, $y) };
+        }
+        // SAFETY: 特別な命令は使わない。
+        unsafe { $op.run::<f32, 16>($rows, $x, $y) }
+    }};
 }
 
 impl Direct {
     /// PyTorch の並び(`[co, ci, kh, kw]`)の重みから作る。`swapped` なら縦と横を入れ替える
     /// (周期の識別器は幅が数サンプルしかないので、長い方向を横にする)。
-    pub fn new(conv: &Conv, swapped: bool) -> Self {
-        let (ci, co, (kh, kw)) = (conv.ci, conv.co, conv.kernel);
-        assert!(co == 1 || co % LANES == 0, "出力のチャンネルは 1 か 16 の倍数");
-        assert!(ci == 1 || ci % LANES == 0, "入力のチャンネルは 1 か 16 の倍数");
-        let taps = kh * kw;
-        let mut wf = vec![0.0; taps * ci * co];
-        let mut wb = vec![0.0; taps * ci * co];
-        for o in 0..co {
-            for i in 0..ci {
-                for ky in 0..kh {
-                    for kx in 0..kw {
-                        let v = conv.w[((o * ci + i) * kh + ky) * kw + kx];
-                        let t = if swapped { kx * kh + ky } else { ky * kw + kx };
-                        if co == 1 {
-                            wf[t * ci + i] = v;
-                        } else {
-                            wf[(((o / LANES) * taps + t) * ci + i) * LANES + o % LANES] = v;
-                        }
-                        if ci == 1 {
-                            wb[t * co + o] = v;
-                        } else {
-                            wb[(((i / LANES) * taps + t) * co + o) * LANES + i % LANES] = v;
+    pub fn new(conv: &Conv, swapped: bool, simd: Simd) -> Self {
+        assert!(simd.available(), "この CPU では {simd:?} を使えません");
+        let flip = |(a, b): (usize, usize)| if swapped { (b, a) } else { (a, b) };
+        let (ci, co) = (conv.ci, conv.co);
+        let (kernel, stride, pad) = (flip(conv.kernel), flip(conv.stride), flip(conv.pad));
+        let lanes = |no: usize| if no == 1 { 1 } else { simd.lanes() };
+        assert!([ci, co].iter().all(|c| c % lanes(*c) == 0), "チャンネルは 1 か {} の倍数", simd.lanes());
+        let weight = |o: usize, i: usize, ky: usize, kx: usize| {
+            let (y, x) = flip((ky, kx));
+            conv.w[((o * ci + i) * conv.kernel.0 + y) * conv.kernel.1 + x]
+        };
+        // 並びは `[no / lanes][ky][kx][ni][lanes]`。
+        let pack = |no: usize, ni: usize, weight: &dyn Fn(usize, usize, usize, usize) -> f32| {
+            let lanes = lanes(no);
+            let mut w = Vec::with_capacity(no * ni * kernel.0 * kernel.1);
+            for block in 0..no / lanes {
+                for ky in 0..kernel.0 {
+                    for kx in 0..kernel.1 {
+                        for i in 0..ni {
+                            w.extend((0..lanes).map(|l| weight(block * lanes + l, i, ky, kx)));
                         }
                     }
                 }
             }
-        }
-        let flip = |(a, b): (usize, usize)| if swapped { (b, a) } else { (a, b) };
-        Self {
-            ci,
-            co,
-            kernel: flip(conv.kernel),
-            stride: flip(conv.stride),
-            pad: flip(conv.pad),
-            swapped,
-            wf,
-            wb,
-            b: conv.b.clone(),
-        }
+            w
+        };
+        assert!(pad.1 <= PAD, "横の詰め物は {PAD} 画素までです");
+        let fwd = Op {
+            ni: ci,
+            no: co,
+            kernel,
+            lanes: lanes(co),
+            w: pack(co, ci, &weight),
+            bias: conv.b.clone(),
+            phases: vec![Phase { first: 0, taps: (0..kernel.1).map(|kx| (kx, PAD - pad.1 + kx)).collect() }],
+            step: stride.1,
+            jump: 1,
+        };
+        // 入力の画素 `ix` には、`ox * stride + kx - pad = ix` になる出力の画素 `ox` とタップ `kx` が効く。
+        let phase = |first: usize| Phase {
+            first,
+            taps: (0..kernel.1)
+                .filter(|kx| (first + pad.1 + kernel.1 * stride.1 - kx).is_multiple_of(stride.1))
+                .map(|kx| (kx, PAD + (first + pad.1 + kernel.1 * stride.1 - kx) / stride.1 - kernel.1))
+                .collect(),
+        };
+        let bwd = Op {
+            ni: co,
+            no: ci,
+            kernel,
+            lanes: lanes(ci),
+            w: pack(ci, co, &|o, i, ky, kx| weight(i, o, ky, kx)),
+            bias: vec![0.0; ci],
+            phases: (0..stride.1).map(phase).collect(),
+            step: 1,
+            jump: stride.1,
+        };
+        Self { ci, co, swapped, kernel, stride, pad, simd, fwd, bwd }
     }
 
     /// 高さ `h`、幅 `w`(入れ替え後)の入力に対する出力の高さと幅。
@@ -250,222 +556,28 @@ impl Direct {
         )
     }
 
-    /// 横に詰め物をした入力の長さ。
-    pub fn padded(&self, (h, w): (usize, usize)) -> usize {
-        h * (w + 2 * self.pad.1) * self.ci
-    }
-
-    /// 出力の行 `oy` で、入力の中に収まるカーネルの行の範囲。
-    fn rows(&self, oy: usize, h: usize) -> (usize, usize) {
-        let (top, p, k) = (oy * self.stride.0, self.pad.0, self.kernel.0);
-        (p.saturating_sub(top), if top + k <= h + p { k } else { h + p - top })
-    }
-
-    /// 詰め物のない `x`(`[h][w][ci]`)を、横に詰め物をした `xp` に写す。`xp` の詰め物の部分は 0 のままにしておくこと。
-    pub fn pad_into(&self, x: &[f32], (h, w): (usize, usize), xp: &mut [f32]) {
-        let (row, wide) = (w * self.ci, (w + 2 * self.pad.1) * self.ci);
-        for iy in 0..h {
-            xp[iy * wide + self.pad.1 * self.ci..][..row].copy_from_slice(&x[iy * row..][..row]);
-        }
-    }
-
-    /// 詰め物つきの `dxp` から、詰め物を除いた `dx` を取り出す。
-    pub fn crop_from(&self, dxp: &[f32], (h, w): (usize, usize), dx: &mut [f32]) {
-        let (row, wide) = (w * self.ci, (w + 2 * self.pad.1) * self.ci);
-        for iy in 0..h {
-            dx[iy * row..][..row].copy_from_slice(&dxp[iy * wide + self.pad.1 * self.ci..][..row]);
-        }
-    }
-
-    /// `xp` は詰め物つきの入力、`y` は `[oh][ow][co]`。
-    pub fn forward(&self, xp: &[f32], hw: (usize, usize), y: &mut [f32]) {
+    /// 高さ `h`、幅 `w`(入れ替え後)の入力の並びと、出力の並び。
+    pub fn planes(&self, hw: (usize, usize)) -> (Plane, Plane) {
         let (oh, ow) = self.out(hw);
-        assert!(xp.len() == self.padded(hw) && y.len() == oh * ow * self.co, "配列の長さが合いません");
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx512f") {
-                // SAFETY: この CPU に AVX-512 があることを上で確かめた。
-                return unsafe { self.forward_avx512(xp, hw, y) };
-            }
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                // SAFETY: この CPU に AVX2 と FMA があることを上で確かめた。
-                return unsafe { self.forward_avx2(xp, hw, y) };
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        return self.forward_with::<std::arch::aarch64::float32x4_t, 6, 4>(xp, hw, y);
-        #[cfg(not(target_arch = "aarch64"))]
-        self.forward_with::<f32, 1, 16>(xp, hw, y)
+        (Plane { h: hw.0, w: hw.1, c: self.ci }, Plane { h: oh, w: ow, c: self.co })
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f")]
-    unsafe fn forward_avx512(&self, xp: &[f32], hw: (usize, usize), y: &mut [f32]) {
-        self.forward_with::<std::arch::x86_64::__m512, 12, 1>(xp, hw, y)
+    /// `x` から `y` を求める。`x` の余白は 0 にしておくこと。`y` の余白には触らない。
+    pub fn forward(&self, x: &[f32], hw: (usize, usize), y: &mut [f32]) {
+        let (xs, ys) = self.planes(hw);
+        let (h, pad, stride) = (xs.h, self.pad.0, self.stride.0);
+        let rows = move |oy: usize, ky: usize| (oy * stride + ky).checked_sub(pad).filter(|iy| *iy < h);
+        with_simd!(self.simd, &self.fwd, rows, (x, xs), (y, ys))
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn forward_avx2(&self, xp: &[f32], hw: (usize, usize), y: &mut [f32]) {
-        self.forward_with::<std::arch::x86_64::__m256, 6, 2>(xp, hw, y)
-    }
-
-    #[inline(always)]
-    fn forward_with<V: Lane, const P: usize, const N: usize>(
-        &self,
-        xp: &[f32],
-        hw: (usize, usize),
-        y: &mut [f32],
-    ) {
-        let (oh, ow) = self.out(hw);
-        let (ci, co, (kh, kw), (sh, sw)) = (self.ci, self.co, self.kernel, self.stride);
-        let wide = hw.1 + 2 * self.pad.1;
-        if co == 1 {
-            for oy in 0..oh {
-                let (ky0, ky1) = self.rows(oy, hw.0);
-                for ox in 0..ow {
-                    let mut acc = self.b[0];
-                    for ky in ky0..ky1 {
-                        let iy = oy * sh + ky - self.pad.0;
-                        for kx in 0..kw {
-                            let xb = (iy * wide + ox * sw + kx) * ci;
-                            acc += dot(&xp[xb..xb + ci], &self.wf[(ky * kw + kx) * ci..][..ci]);
-                        }
-                    }
-                    y[oy * ow + ox] = acc;
-                }
-            }
-            return;
-        }
-        let taps = kh * kw;
-        for oy in 0..oh {
-            let (ky0, ky1) = self.rows(oy, hw.0);
-            let mut ox = 0;
-            while ox < ow {
-                // 行の最後は、手前と重ねて `P` 画素ぶん計算し直す(同じ値を書くだけ)。
-                let at = if ox + P <= ow { ox } else { ow.saturating_sub(P) };
-                let count = P.min(ow - at);
-                for jb in 0..co / LANES {
-                    // SAFETY: かたよりは `co` 個あり、`jb * 16 + 16 <= co`。
-                    let bias: [V; N] = unsafe { load16(self.b[jb * LANES..][..LANES].as_ptr()) };
-                    let mut acc = [bias; P];
-                    for ky in ky0..ky1 {
-                        let iy = oy * sh + ky - self.pad.0;
-                        for kx in 0..kw {
-                            let xb = (iy * wide + at * sw + kx) * ci;
-                            // 画素が `P` に満たない行では、足りないぶんも最後の画素を読む(結果は捨てる)。
-                            let s: [*const f32; P] =
-                                std::array::from_fn(|p| xp[xb + p.min(count - 1) * sw * ci..][..ci].as_ptr());
-                            let w =
-                                self.wf[((jb * taps + ky * kw + kx) * ci) * LANES..][..ci * LANES].as_ptr();
-                            // SAFETY: `w` は `ci * 16` 個、`s[p]` は `ci` 個の範囲を上で切り出している。
-                            acc = unsafe { block(w, ci, s, acc) };
-                        }
-                    }
-                    for (p, a) in acc.into_iter().enumerate().take(count) {
-                        // SAFETY: 書く先は 16 個ぶん切り出している。
-                        unsafe {
-                            store16(a, y[((oy * ow + at + p) * co) + jb * LANES..][..LANES].as_mut_ptr())
-                        };
-                    }
-                }
-                ox = at + count;
-            }
-        }
-    }
-
-    /// `dy` は `[oh][ow][co]`。詰め物つきの `dxp` に足し込む(呼ぶ前に 0 にしておく)。
-    pub fn backward(&self, dy: &[f32], hw: (usize, usize), dxp: &mut [f32]) {
-        let (oh, ow) = self.out(hw);
-        assert!(dxp.len() == self.padded(hw) && dy.len() == oh * ow * self.co, "配列の長さが合いません");
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx512f") {
-                // SAFETY: この CPU に AVX-512 があることを上で確かめた。
-                return unsafe { self.backward_avx512(dy, hw, dxp) };
-            }
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                // SAFETY: この CPU に AVX2 と FMA があることを上で確かめた。
-                return unsafe { self.backward_avx2(dy, hw, dxp) };
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        return self.backward_with::<std::arch::aarch64::float32x4_t, 6, 4>(dy, hw, dxp);
-        #[cfg(not(target_arch = "aarch64"))]
-        self.backward_with::<f32, 1, 16>(dy, hw, dxp)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f")]
-    unsafe fn backward_avx512(&self, dy: &[f32], hw: (usize, usize), dxp: &mut [f32]) {
-        self.backward_with::<std::arch::x86_64::__m512, 12, 1>(dy, hw, dxp)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn backward_avx2(&self, dy: &[f32], hw: (usize, usize), dxp: &mut [f32]) {
-        self.backward_with::<std::arch::x86_64::__m256, 6, 2>(dy, hw, dxp)
-    }
-
-    #[inline(always)]
-    fn backward_with<V: Lane, const P: usize, const N: usize>(
-        &self,
-        dy: &[f32],
-        hw: (usize, usize),
-        dxp: &mut [f32],
-    ) {
-        let (oh, ow) = self.out(hw);
-        let (ci, co, (kh, kw), (sh, sw)) = (self.ci, self.co, self.kernel, self.stride);
-        let wide = hw.1 + 2 * self.pad.1;
-        if ci == 1 {
-            for oy in 0..oh {
-                let (ky0, ky1) = self.rows(oy, hw.0);
-                for ox in 0..ow {
-                    let d = &dy[(oy * ow + ox) * co..][..co];
-                    for ky in ky0..ky1 {
-                        let iy = oy * sh + ky - self.pad.0;
-                        for kx in 0..kw {
-                            dxp[iy * wide + ox * sw + kx] += dot(d, &self.wb[(ky * kw + kx) * co..][..co]);
-                        }
-                    }
-                }
-            }
-            return;
-        }
-        let taps = kh * kw;
-        for oy in 0..oh {
-            let (ky0, ky1) = self.rows(oy, hw.0);
-            let mut ox = 0;
-            while ox < ow {
-                // 足し込みなので、行の最後を手前と重ねることはできない。端数の画素は、余った枠で最後の画素を
-                // 計算し直すが、その結果は書き戻さない。
-                let count = P.min(ow - ox);
-                let s: [*const f32; P] =
-                    std::array::from_fn(|p| dy[(oy * ow + ox + p.min(count - 1)) * co..][..co].as_ptr());
-                for ky in ky0..ky1 {
-                    let iy = oy * sh + ky - self.pad.0;
-                    for kx in 0..kw {
-                        let xb = (iy * wide + ox * sw + kx) * ci;
-                        for ib in 0..ci / LANES {
-                            let w =
-                                self.wb[((ib * taps + ky * kw + kx) * co) * LANES..][..co * LANES].as_ptr();
-                            // SAFETY: 読む先は 16 個ぶん切り出している。余った枠は最後の画素を読む。
-                            let mut acc: Acc<V, P, N> = std::array::from_fn(|p| unsafe {
-                                load16(dxp[xb + p.min(count - 1) * sw * ci + ib * LANES..][..LANES].as_ptr())
-                            });
-                            // SAFETY: `w` は `co * 16` 個、`s[p]` は `co` 個の範囲を上で切り出している。
-                            acc = unsafe { block(w, co, s, acc) };
-                            for (p, a) in acc.into_iter().enumerate().take(count) {
-                                // SAFETY: 書く先は 16 個ぶん切り出している。
-                                unsafe {
-                                    store16(a, dxp[xb + p * sw * ci + ib * LANES..][..LANES].as_mut_ptr())
-                                };
-                            }
-                        }
-                    }
-                }
-                ox += count;
-            }
-        }
+    /// 出力側の勾配 `dy` から、入力側の勾配 `dx` を求める。`dy` の余白は 0 にしておくこと。`dx` の余白には触らない。
+    pub fn backward(&self, dy: &[f32], hw: (usize, usize), dx: &mut [f32]) {
+        let (xs, ys) = self.planes(hw);
+        let (h, pad, stride) = (ys.h, self.pad.0, self.stride.0);
+        let rows = move |iy: usize, ky: usize| {
+            let at = (iy + pad).checked_sub(ky)?;
+            (at.is_multiple_of(stride) && at / stride < h).then_some(at / stride)
+        };
+        with_simd!(self.simd, &self.bwd, rows, (dy, ys), (dx, xs))
     }
 }

@@ -1,13 +1,14 @@
 //! 識別器の畳み込みだけの照合と計測。`py/kernel.py fixture` が書いたファイルを読む。
-//!   kernel [fx/kernel.bin] [--reps 15] [--impl direct|im2col]
+//!   kernel [fx/kernel.bin] [--reps 15] [--impl avx512|avx2|neon|scalar|im2col] [--layers]
 //! 全層の順伝播と、入力への逆伝播を1スレッドで続けて行い、PyTorch の値との相対誤差と、1巡の時間を出す。
-//! `direct` は並べ直しなしの畳み込み(`src/direct.rs`)、`im2col` は列に並べ直して行列積にする版(`src/conv.rs`)。
+//! `im2col` は列に並べ直して行列積にする版(`src/conv.rs`)、ほかは並べ直しなしの版(`src/direct.rs`)で使う命令。
+//! 付けなければ、並べ直しなしの版をこの CPU で一番速い命令で動かす。`--layers` は層ごとの内訳も出す。
 
 use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 use tts_train_proto::conv::Conv;
-use tts_train_proto::direct::Direct;
+use tts_train_proto::direct::{Direct, PAD, Plane, Simd};
 
 struct Case {
     conv: Conv,
@@ -53,21 +54,22 @@ fn read(path: &str) -> Result<Vec<Case>> {
     Ok(cases)
 }
 
-/// `[c][h][w]` を `[h][w][c]` に並べ替える。`swap` なら `[w][h][c]`。
+/// `[c][h][w]` を、余白つきの `[h][w][c]` に並べ替える。`swap` なら `[w][h][c]`。
 fn last(x: &[f32], c: usize, (h, w): (usize, usize), swap: bool) -> Vec<f32> {
-    let mut out = vec![0.0; x.len()];
+    let plane = if swap { Plane { h: w, w: h, c } } else { Plane { h, w, c } };
+    let mut out = vec![0.0; plane.len()];
     for k in 0..c {
         for iy in 0..h {
             for ix in 0..w {
-                let to = if swap { ix * h + iy } else { iy * w + ix };
-                out[to * c + k] = x[(k * h + iy) * w + ix];
+                let (y, x_) = if swap { (ix, iy) } else { (iy, ix) };
+                out[y * plane.row() + (PAD + x_) * c + k] = x[(k * h + iy) * w + ix];
             }
         }
     }
     out
 }
 
-/// `direct` 用に並べ替えた1層ぶん。
+/// 並べ直しなしの版のために並べ替えた1層ぶん。
 struct Prepared {
     conv: Direct,
     hw: (usize, usize),
@@ -77,13 +79,12 @@ struct Prepared {
     dx: Vec<f32>,
 }
 
-fn prepare(case: &Case) -> Prepared {
+fn prepare(case: &Case, simd: Simd) -> Prepared {
     let swap = case.conv.kernel.1 == 1 && case.hw.1 < 16;
-    let conv = Direct::new(&case.conv, swap);
+    let conv = Direct::new(&case.conv, swap, simd);
     let out = case.conv.out(case.hw);
-    let flip = |(a, b): (usize, usize)| if swap { (b, a) } else { (a, b) };
     Prepared {
-        hw: flip(case.hw),
+        hw: if swap { (case.hw.1, case.hw.0) } else { case.hw },
         x: last(&case.x, conv.ci, case.hw, swap),
         y: last(&case.y, conv.co, out, swap),
         dy: last(&case.dy, conv.co, out, swap),
@@ -105,73 +106,91 @@ fn error(got: &[f32], want: &[f32]) -> f64 {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut path = "fx/kernel.bin".to_string();
-    let mut reps = 15;
-    let mut direct = true;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let (mut reps, mut simd, mut per_layer) = (15, Some(Simd::best()), false);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
             "--reps" => {
-                i += 1;
-                reps = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+                reps = rest.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 ensure!(reps > 0, "--reps には回数を付けます");
             }
             "--impl" => {
-                i += 1;
-                direct = match args.get(i).map(String::as_str) {
-                    Some("direct") => true,
-                    Some("im2col") => false,
-                    _ => bail!("--impl は direct か im2col です"),
+                simd = match rest.next().map(String::as_str) {
+                    Some("im2col") => None,
+                    Some("avx512") => Some(Simd::Avx512),
+                    Some("avx2") => Some(Simd::Avx2),
+                    Some("neon") => Some(Simd::Neon),
+                    Some("scalar") => Some(Simd::Scalar),
+                    _ => bail!("--impl は avx512、avx2、neon、scalar、im2col のどれかです"),
                 };
+                ensure!(simd.is_none_or(Simd::available), "この CPU では使えません");
             }
+            "--layers" => per_layer = true,
             other if !other.starts_with("--") => path = other.to_string(),
             other => bail!("知らないオプション: {other}"),
         }
-        i += 1;
     }
     let cases = read(&path)?;
-    let prepared: Vec<Prepared> = if direct { cases.iter().map(prepare).collect() } else { Vec::new() };
-    let mut padded: Vec<Vec<f32>> = prepared.iter().map(|p| vec![0.0; p.conv.padded(p.hw)]).collect();
+    let prepared: Vec<Prepared> = simd.map_or(Vec::new(), |s| cases.iter().map(|c| prepare(c, s)).collect());
     let (mut y, mut dx, mut col) = (Vec::new(), Vec::new(), Vec::new());
     let mut worst = 0.0f64;
     let mut times = Vec::new();
+    let mut split = vec![(f64::INFINITY, f64::INFINITY); cases.len()];
     for rep in 0..reps + 2 {
         let start = Instant::now();
         for (k, case) in cases.iter().enumerate() {
-            if direct {
-                let (p, xp) = (&prepared[k], &mut padded[k]);
+            let begin = Instant::now();
+            let middle;
+            if simd.is_some() {
+                let p = &prepared[k];
                 y.resize(p.y.len(), 0.0);
                 dx.resize(p.dx.len(), 0.0);
-                p.conv.pad_into(&p.x, p.hw, xp);
-                p.conv.forward(xp, p.hw, &mut y);
                 if rep == 0 {
-                    worst = worst.max(error(&y, &p.y));
+                    y.fill(0.0);
+                    dx.fill(0.0);
                 }
-                xp.fill(0.0);
-                p.conv.backward(&p.dy, p.hw, xp);
-                p.conv.crop_from(xp, p.hw, &mut dx);
-                xp.fill(0.0);
+                p.conv.forward(&p.x, p.hw, &mut y);
+                middle = Instant::now();
+                p.conv.backward(&p.dy, p.hw, &mut dx);
                 if rep == 0 {
-                    worst = worst.max(error(&dx, &p.dx));
+                    worst = worst.max(error(&y, &p.y)).max(error(&dx, &p.dx));
                 }
-                continue;
+            } else {
+                case.conv.forward(&case.x, case.hw, &mut y, &mut col);
+                middle = Instant::now();
+                case.conv.backward(&case.dy, case.hw, &mut dx, &mut col);
+                if rep == 0 {
+                    worst = worst.max(error(&y, &case.y)).max(error(&dx, &case.dx));
+                }
             }
-            case.conv.forward(&case.x, case.hw, &mut y, &mut col);
-            if rep == 0 {
-                worst = worst.max(error(&y, &case.y));
-            }
-            case.conv.backward(&case.dy, case.hw, &mut dx, &mut col);
-            if rep == 0 {
-                worst = worst.max(error(&dx, &case.dx));
-            }
+            let (f, b) = ((middle - begin).as_secs_f64(), middle.elapsed().as_secs_f64());
+            split[k] = (split[k].0.min(f), split[k].1.min(b));
         }
         if rep >= 2 {
             times.push(start.elapsed().as_secs_f64());
         }
     }
+    if per_layer {
+        for (case, (f, b)) in cases.iter().zip(&split) {
+            let (c, (oh, ow)) = (&case.conv, case.conv.out(case.hw));
+            let work = (2 * c.ci * c.co * c.kernel.0 * c.kernel.1 * oh * ow) as f64 / 1e9;
+            println!(
+                "{:3}→{:3} {:?} {:?}: 順 {:6.3} ms {:4.0} GFLOP/s、逆 {:6.3} ms {:4.0} GFLOP/s",
+                c.ci,
+                c.co,
+                c.kernel,
+                case.hw,
+                f * 1e3,
+                work / f,
+                b * 1e3,
+                work / b
+            );
+        }
+    }
     times.sort_by(f64::total_cmp);
+    let name = simd.map_or("im2col".to_string(), |s| format!("direct {s:?}"));
     println!(
-        "{{\"what\": \"kernel\", \"impl\": \"rust {}\", \"threads\": 1, \"layers\": {}, \"error\": {worst:.2e}, \"best_s\": {:.5}, \"median_s\": {:.5}}}",
-        if direct { "direct" } else { "im2col" },
+        "{{\"what\": \"kernel\", \"impl\": \"rust {name}\", \"threads\": 1, \"layers\": {}, \"error\": {worst:.2e}, \"best_s\": {:.5}, \"median_s\": {:.5}}}",
         cases.len(),
         times[0],
         times[times.len() / 2]
