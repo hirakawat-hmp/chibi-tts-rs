@@ -59,18 +59,28 @@ pub struct Left<'a> {
     pub step: usize,
 }
 
+/// 積に足すもの。
+#[derive(Clone, Copy)]
+pub enum Plus<'a> {
+    Nothing,
+    /// 列ごとの値。
+    Row(&'a [f32]),
+    /// `y` に入っている値(積を足し込む)。
+    Old,
+}
+
 struct Mul<'a> {
     x: Left<'a>,
     w: Right<'a>,
-    bias: &'a [f32],
+    plus: Plus<'a>,
     y: &'a mut [f32],
     /// (行、足し合わせる数、列)。`y` の行の間隔は列の数と同じ。
     size: (usize, usize, usize),
 }
 
-/// `y = x w + bias`。`bias` が空なら 0。`cols` は [`COLUMNS`] の倍数。
-pub fn mul(simd: Simd, x: Left, w: Right, bias: &[f32], y: &mut [f32], size: (usize, usize, usize)) {
-    simd.run(Mul { x, w, bias, y, size });
+/// `y = x w + plus`。`cols` は [`COLUMNS`] の倍数。
+pub fn mul(simd: Simd, x: Left, w: Right, plus: Plus, y: &mut [f32], size: (usize, usize, usize)) {
+    simd.run(Mul { x, w, plus, y, size });
 }
 
 /// `P` 行 × `N` 本ぶんの列。
@@ -82,7 +92,7 @@ unsafe fn tile<V: Lane, const P: usize, const N: usize>(
     n: usize,
     (mut x, row, step): (*const f32, usize, usize),
     (mut w, down): (*const f32, usize),
-    bias: Option<*const f32>,
+    plus: Option<(*const f32, usize)>,
     (y, out): (*mut f32, usize),
 ) {
     // SAFETY: 範囲は呼び出し側の約束どおり。
@@ -101,7 +111,10 @@ unsafe fn tile<V: Lane, const P: usize, const N: usize>(
         }
         for (p, a) in acc.iter().enumerate() {
             for (r, v) in a.iter().enumerate() {
-                let v = if let Some(b) = bias { v.add(V::load(b.add(r * V::WIDTH))) } else { *v };
+                let v = match plus {
+                    Some((b, row)) => v.add(V::load(b.add(p * row + r * V::WIDTH))),
+                    None => *v,
+                };
                 v.store(y.add(p * out + r * V::WIDTH));
             }
         }
@@ -123,7 +136,7 @@ impl Mul<'_> {
         assert!(
             w_at + (n - 1) * w.step + lanes <= w.w.len() && c + lanes <= cols && rows * cols <= self.y.len()
         );
-        let bias = if self.bias.is_empty() { None } else { Some(self.bias[c..][..lanes].as_ptr()) };
+        let bias = if let Plus::Row(b) = self.plus { Some(b[c..][..lanes].as_ptr()) } else { None };
         let parts = rows.div_ceil(if V::WIDTH == 16 { 14 } else { 6 });
         let mut at = 0;
         for part in 0..parts {
@@ -134,10 +147,15 @@ impl Mul<'_> {
                 let x = (x.x.as_ptr().add(at * x.row), x.row, x.step);
                 let w = (w.w.as_ptr().add(w_at), w.step);
                 let y = (self.y.as_mut_ptr().add(at * cols + c), cols);
+                let plus = match self.plus {
+                    Plus::Nothing => None,
+                    Plus::Row(_) => bias.map(|b| (b, 0)),
+                    Plus::Old => Some((y.0.cast_const(), cols)),
+                };
                 macro_rules! tiles {
                     ($($p:literal)*) => {
                         match size {
-                            $($p => tile::<V, $p, N>(n, x, w, bias, y),)*
+                            $($p => tile::<V, $p, N>(n, x, w, plus, y),)*
                             _ => unreachable!(),
                         }
                     };
@@ -198,8 +216,10 @@ pub fn softmax(simd: Simd, p: &mut [f32], row: usize, t: usize) {
                         v.store(at.add(i));
                     }
                     let scale = V::splat(1.0 / sum.sum());
+                    // ごく小さい値はちょうど 0 にする。非正規化数が混じると、掛け算が10倍ほど遅くなる。
+                    let tiny = V::splat(1e-20);
                     for i in (0..row).step_by(V::WIDTH) {
-                        V::load(at.add(i)).mul(scale).store(at.add(i));
+                        V::load(at.add(i)).mul(scale).sub(tiny).max(V::splat(0.0)).store(at.add(i));
                     }
                 }
             }
@@ -248,7 +268,7 @@ pub fn gelu(simd: Simd, x: &mut [f32], y: &mut [f32]) {
                     let bell = v.mul(v).mul(V::splat(-0.5)).exp();
                     // 正規分布の片側の確率 q = exp(-v²/2) × (t の多項式)、t = 1 / (1 + 0.2316 |v|)。相対誤差 3e-7。
                     let t = one.div(one.add_mul(size, V::splat(0.231_641_9)));
-                    let mut q = V::splat(-0.070_323_786);
+                    let mut q = V::splat(-0.070_323_79);
                     for c in [
                         0.247_255_63,
                         -0.200_890_21,

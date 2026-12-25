@@ -11,13 +11,22 @@ use rayon::prelude::*;
 
 use crate::Rng;
 use crate::dense::{
-    COLUMNS, Left, Packed, Right, depthwise, gelu, mul, norm, norm_back, softmax, softmax_back,
+    COLUMNS, Left, Packed, Plus, Right, depthwise, gelu, mul, norm, norm_back, softmax, softmax_back,
 };
 use crate::fixture::Fixture;
 use crate::mm::mm;
 use crate::simd::{Buf, Simd};
 
 const EPS: f32 = 1e-5;
+
+/// まとめて最後の段階まで計算する行の数。途中の結果がキャッシュに残っているうちに次の段階へ渡す。
+/// 行列積がまとめて計算する行の数(14 と 6)の倍数にすると、端数が出ない。
+const BAND: usize = 84;
+
+/// 帯ごとに足し込む行列積で、最初の帯は前の値を捨て、次からは足す。
+fn onto(at: usize) -> Plus<'static> {
+    if at == 0 { Plus::Nothing } else { Plus::Old }
+}
 
 /// 全結合の層と差分。出力は `x Wᵀ + (x Aᵀ) Bᵀ + bias + d`。
 pub struct Linear {
@@ -159,14 +168,14 @@ impl Linear {
         ready
     }
 
-    /// 出力 `[t, out]` を求める。
-    fn forward(&self, simd: Simd, ready: &Ready, x: &[f32], t: usize, y: &mut Buf) {
-        y.reshape(t * self.out);
+    /// `t` 行ぶんの出力 `[t, out]` を求める。
+    fn forward(&self, simd: Simd, ready: &Ready, x: &[f32], t: usize, y: &mut [f32]) {
         let size = (t, self.inp, self.out);
-        mul(simd, rows(x, self.inp), ready.forward.right(), &ready.shift, y, size);
+        mul(simd, rows(x, self.inp), ready.forward.right(), Plus::Row(&ready.shift), y, size);
     }
 
-    /// 入力側の勾配を `dx` に書き、差分の勾配を返す。土台の行列 `W` の勾配は作らない。
+    /// `t` 行ぶんの、入力側の勾配を `dx` に書き、差分の勾配を `sums` に足し込む(`plus` が `Nothing` なら上書き)。
+    /// 土台の行列 `W` の勾配は作らない。
     #[allow(clippy::too_many_arguments)]
     fn backward(
         &self,
@@ -175,25 +184,42 @@ impl Linear {
         dy: &[f32],
         x: &[f32],
         t: usize,
-        dx: &mut Buf,
-        (low, through): (&mut Buf, &mut Buf),
-    ) -> LinearGrad {
+        dx: &mut [f32],
+        sums: &mut Sums,
+        plus: Plus,
+    ) {
         let (out, inp, rank) = (self.out, self.inp, self.rank);
-        dx.reshape(t * inp);
-        mul(simd, rows(dy, out), ready.backward.right(), &[], dx, (t, out, inp));
+        let Sums { low, through, a, b } = sums;
+        mul(simd, rows(dy, out), ready.backward.right(), Plus::Nothing, dx, (t, out, inp));
         low.reshape(t * COLUMNS);
         through.reshape(t * COLUMNS);
-        mul(simd, rows(x, inp), ready.a.right(), &[], low, (t, inp, COLUMNS));
-        mul(simd, rows(dy, out), ready.b.right(), &[], through, (t, out, COLUMNS));
+        a.reshape(rank * inp);
+        b.reshape((rank + 1) * out);
+        mul(simd, rows(x, inp), ready.a.right(), Plus::Nothing, low, (t, inp, COLUMNS));
+        mul(simd, rows(dy, out), ready.b.right(), Plus::Nothing, through, (t, out, COLUMNS));
         // `dy` の列ごとの和(`d` の勾配)も、1 だけの列を足して一緒に求める。
         low.iter_mut().skip(rank).step_by(COLUMNS).for_each(|v| *v = 1.0);
-        let mut a = vec![0.0; rank * inp];
-        mul(simd, columns(through, COLUMNS), plain(x, inp), &[], &mut a, (rank, t, inp));
-        let mut sums = vec![0.0; (rank + 1) * out];
-        mul(simd, columns(low, COLUMNS), plain(dy, out), &[], &mut sums, (rank + 1, t, out));
-        let b = (0..out * rank).map(|i| sums[(i % rank) * out + i / rank]).collect();
-        LinearGrad { a, b, d: sums.split_off(rank * out) }
+        mul(simd, columns(through, COLUMNS), plain(x, inp), plus, a, (rank, t, inp));
+        mul(simd, columns(low, COLUMNS), plain(dy, out), plus, b, (rank + 1, t, out));
     }
+
+    /// 全部の行を足し終えた `sums` から、差分の勾配を取り出す。
+    fn grad(&self, sums: &Sums) -> LinearGrad {
+        let (out, rank) = (self.out, self.rank);
+        let b = (0..out * rank).map(|i| sums.b[(i % rank) * out + i / rank]).collect();
+        LinearGrad { a: sums.a.to_vec(), b, d: sums.b[rank * out..].to_vec() }
+    }
+}
+
+/// 全結合の層の差分の勾配を、行の帯ごとに足し込む場所。
+#[derive(Default)]
+struct Sums {
+    low: Buf,
+    through: Buf,
+    /// `A` の勾配 `[rank][inp]`。
+    a: Buf,
+    /// `B` の勾配を転置した `[rank][out]` と、最後の1行に `d` の勾配。
+    b: Buf,
 }
 
 /// `[行][width]` をそのまま左側に使う。
@@ -268,8 +294,7 @@ struct Work {
     d_q: Buf,
     d_k: Buf,
     d_v: Buf,
-    low: Buf,
-    through: Buf,
+    sums: [Sums; 2],
 }
 
 /// 隣り合う2つずつを回転させ、`scale` を掛ける。
@@ -325,8 +350,10 @@ impl Block {
         w.unit1.reshape(t * c);
         let (gain1, shift1) = &ready.norm1;
         norm(simd, x, (gain1, shift1), EPS, &mut w.n1, &mut w.unit1, &mut w.inverse1);
+        w.qkv.reshape(3 * t * c);
         self.qkv.forward(simd, &ready.qkv, &w.n1, t, &mut w.qkv);
         self.attention(ready, w, t);
+        w.attended.reshape(t * c);
         self.out.forward(simd, &ready.out, &w.mixed, t, &mut w.attended);
         let x1 = add(x, &w.attended);
 
@@ -339,20 +366,36 @@ impl Block {
         norm(simd, &x1, (gain2, shift2), EPS, &mut w.n2[pad..][..t * c], &mut w.unit2, &mut w.inverse2);
         w.local.reshape(t * c);
         depthwise(simd, &w.n2, &self.depthwise, &ready.depthwise_shift, &mut w.local);
-        self.expand.forward(simd, &ready.expand, &w.local, t, &mut w.expanded);
-        w.active.reshape(w.expanded.len());
-        gelu(simd, &mut w.expanded, &mut w.active);
-        self.project.forward(simd, &ready.project, &w.active, t, &mut w.projected);
+        let wide = self.expand.out;
+        for m in [&mut w.expanded, &mut w.active] {
+            m.reshape(t * wide);
+        }
+        w.projected.reshape(t * c);
+        for at in (0..t).step_by(BAND) {
+            let n = BAND.min(t - at);
+            let slope = &mut w.expanded[at * wide..][..n * wide];
+            let active = &mut w.active[at * wide..][..n * wide];
+            self.expand.forward(simd, &ready.expand, &w.local[at * c..], n, slope);
+            gelu(simd, slope, active);
+            self.project.forward(simd, &ready.project, active, n, &mut w.projected[at * c..]);
+        }
         let y = add(&x1, &w.projected);
 
         // ---- 逆伝播: 全結合と畳み込み
         let mut grads = Grads::default();
-        let small = (&mut w.low, &mut w.through);
-        grads.project =
-            self.project.backward(simd, &ready.project, dy, &w.active, t, &mut w.d_expanded, small);
-        w.d_expanded.iter_mut().zip(&w.expanded[..]).for_each(|(d, slope)| *d *= slope);
-        let small = (&mut w.low, &mut w.through);
-        grads.expand = self.expand.backward(simd, &ready.expand, &w.d_expanded, &w.local, t, &mut w.d, small);
+        w.d.reshape(t * c);
+        w.d_expanded.reshape(BAND.min(t) * wide);
+        let [first, second] = &mut w.sums;
+        for at in (0..t).step_by(BAND) {
+            let n = BAND.min(t - at);
+            let (d, active) = (&mut w.d_expanded[..n * wide], &w.active[at * wide..]);
+            self.project.backward(simd, &ready.project, &dy[at * c..], active, n, d, first, onto(at));
+            d.iter_mut().zip(&w.expanded[at * wide..]).for_each(|(d, slope)| *d *= slope);
+            let (x, dx) = (&w.local[at * c..], &mut w.d[at * c..]);
+            self.expand.backward(simd, &ready.expand, d, x, n, dx, second, onto(at));
+        }
+        grads.project = self.project.grad(first);
+        grads.expand = self.expand.grad(second);
         w.d_local.reshape(t * c + 2 * pad);
         w.d_local[..pad].fill(0.0);
         w.d_local[pad + t * c..].fill(0.0);
@@ -368,11 +411,19 @@ impl Block {
         let d_x1 = add(&w.d, dy);
 
         // ---- 逆伝播: 注意機構
-        let small = (&mut w.low, &mut w.through);
-        grads.out = self.out.backward(simd, &ready.out, &d_x1, &w.mixed, t, &mut w.d, small);
+        for at in (0..t).step_by(BAND) {
+            let (n, dx) = (BAND.min(t - at), &mut w.d[at * c..]);
+            let (d, x) = (&d_x1[at * c..], &w.mixed[at * c..]);
+            self.out.backward(simd, &ready.out, d, x, n, dx, &mut w.sums[0], onto(at));
+        }
+        grads.out = self.out.grad(&w.sums[0]);
         self.attention_back(ready, w, t);
-        let small = (&mut w.low, &mut w.through);
-        grads.qkv = self.qkv.backward(simd, &ready.qkv, &w.d_qkv, &w.n1, t, &mut w.d, small);
+        for at in (0..t).step_by(BAND) {
+            let (n, dx) = (BAND.min(t - at), &mut w.d[at * c..]);
+            let (d, x) = (&w.d_qkv[at * 3 * c..], &w.n1[at * c..]);
+            self.qkv.backward(simd, &ready.qkv, d, x, n, dx, &mut w.sums[0], onto(at));
+        }
+        grads.qkv = self.qkv.grad(&w.sums[0]);
         grads.norm1 = NormGrad { dw: vec![0.0; c], d: vec![0.0; c] };
         let into = (&mut grads.norm1.dw[..], &mut grads.norm1.d[..]);
         norm_back(simd, &mut w.d, gain1, &w.unit1, &w.inverse1, into);
@@ -404,9 +455,14 @@ impl Block {
                 head.v[to].copy_from_slice(part(2));
             }
             w.packed.fill(&head.k, (width, t), simd.lanes(), |i, r| r * width + i);
-            mul(simd, rows(&head.q, width), w.packed.right(), &[], &mut head.p, (t, width, wide));
-            softmax(simd, &mut head.p, wide, t);
-            mul(simd, rows(&head.p, wide), plain(&head.v, width), &[], &mut head.o, (t, t, width));
+            for at in (0..t).step_by(BAND) {
+                let n = BAND.min(t - at);
+                let (q, o) = (rows(&head.q[at * width..], width), &mut head.o[at * width..]);
+                let p = &mut head.p[at * wide..][..n * wide];
+                mul(simd, q, w.packed.right(), Plus::Nothing, p, (n, width, wide));
+                softmax(simd, p, wide, t);
+                mul(simd, rows(p, wide), plain(&head.v, width), Plus::Nothing, o, (n, t, width));
+            }
             for (row, o) in w.mixed.chunks_exact_mut(c).zip(head.o.chunks_exact(width)) {
                 row[h * width..][..width].copy_from_slice(o);
             }
@@ -423,7 +479,7 @@ impl Block {
         for m in [&mut w.d_o, &mut w.d_q, &mut w.d_k, &mut w.d_v] {
             m.reshape(t * width);
         }
-        w.d_p.reshape(t * wide);
+        w.d_p.reshape(BAND.min(t) * wide);
         for (h, head) in w.heads.iter().enumerate() {
             for (row, d) in w.d.chunks_exact(c).zip(w.d_o.chunks_exact_mut(width)) {
                 d.copy_from_slice(&row[h * width..][..width]);
@@ -432,13 +488,18 @@ impl Block {
             let dot = |(d, o): (&[f32], &[f32])| d.iter().zip(o).map(|(d, o)| d * o).sum::<f32>();
             let dots: Vec<f32> = w.d_o.chunks_exact(width).zip(head.o.chunks_exact(width)).map(dot).collect();
             w.packed.fill(&head.v, (width, t), simd.lanes(), |i, r| r * width + i);
-            mul(simd, rows(&w.d_o, width), w.packed.right(), &[], &mut w.d_p, (t, width, wide));
-            softmax_back(simd, &mut w.d_p, &head.p, wide, &dots);
-            // 列の向きに読むので、上で `p` を行の順に読んでキャッシュに載せてから計算する。
-            mul(simd, columns(&head.p, wide), plain(&w.d_o, width), &[], &mut w.d_v, (t, t, width));
-            mul(simd, rows(&w.d_p, wide), plain(&head.k, width), &[], &mut w.d_q, (t, t, width));
-            // q には、順伝播で scale を掛けてある。
-            mul(simd, columns(&w.d_p, wide), plain(&head.q, width), &[], &mut w.d_k, (t, t, width));
+            for at in (0..t).step_by(BAND) {
+                let n = BAND.min(t - at);
+                // q には、順伝播で scale を掛けてある。
+                let (p, q) = (&head.p[at * wide..][..n * wide], &head.q[at * width..]);
+                let (d_o, d_q) = (&w.d_o[at * width..], &mut w.d_q[at * width..]);
+                let d_p = &mut w.d_p[..n * wide];
+                mul(simd, rows(d_o, width), w.packed.right(), Plus::Nothing, d_p, (n, width, wide));
+                softmax_back(simd, d_p, p, wide, &dots[at..at + n]);
+                mul(simd, rows(d_p, wide), plain(&head.k, width), Plus::Nothing, d_q, (n, t, width));
+                mul(simd, columns(p, wide), plain(d_o, width), onto(at), &mut w.d_v, (t, n, width));
+                mul(simd, columns(d_p, wide), plain(q, width), onto(at), &mut w.d_k, (t, n, width));
+            }
             for (r, row) in w.d_qkv.chunks_exact_mut(3 * c).enumerate() {
                 let from = r * width..(r + 1) * width;
                 let half = r * width / 2..(r + 1) * width / 2;
