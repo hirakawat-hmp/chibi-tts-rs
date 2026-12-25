@@ -160,7 +160,7 @@ cargo test -- --include-ignored  # models/ のモデルを使うテストも含�
 cd web && scripts/build.sh && npm test
 ```
 
-リリースするときは、`Cargo.toml` と `web/package.json` のバージョンを上げてから、同じ番号のタグ(`v0.1.0` など)をpushします。すべての環境でテストとビルドが成功したときだけ、GitHubのReleasesに実行ファイルとnpmパッケージを公開します。リリースノートには、その場で測った本家との速度の比較も載せます。タグをpushする前に確認するには、Actionsの「Release」を手動で実行します。
+リリースするときは、`Cargo.toml` と `web/package.json` のバージョンを上げてから、Actionsの「Release」を `publish` を選んで実行するか、同じ番号のタグ(`v0.1.0` など)をpushします。すべての環境でテストとビルドが成功したときだけ、GitHubのReleasesに実行ファイルとnpmパッケージを公開します。リリースノートには、その場で測った本家との速度の比較も載せます。公開する前に確認するには、`publish` を選ばずに「Release」を実行します。
 
 | フォルダ | 内容 |
 |---|---|
