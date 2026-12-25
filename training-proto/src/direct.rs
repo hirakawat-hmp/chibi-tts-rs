@@ -8,64 +8,7 @@
 //! AVX-512、AVX2、NEON で同じコードを使い、違うのはレジスタの幅と、まとめる画素とチャンネルの数だけ。
 
 use crate::conv::Conv;
-
-/// 64バイトの境界から始まる f32 の並び。レジスタ1本ぶんの読み書きが、キャッシュの行をまたがないようにする。
-#[derive(Clone, Default)]
-pub struct Buf {
-    lines: Vec<Line>,
-    len: usize,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C, align(64))]
-struct Line([f32; 16]);
-
-// SAFETY: f32 が16個並ぶだけで、すき間はない(64バイト)。
-unsafe impl bytemuck::Zeroable for Line {}
-// SAFETY: 同上。
-unsafe impl bytemuck::Pod for Line {}
-
-impl Buf {
-    pub fn zeros(len: usize) -> Self {
-        Self { lines: vec![Line([0.0; 16]); len.div_ceil(16)], len }
-    }
-
-    /// 長さを変える。中身は決まっていないが、長さが前と同じなら前のまま。
-    pub fn reshape(&mut self, len: usize) {
-        if self.lines.len() < len.div_ceil(16) {
-            *self = Self::zeros(len);
-        }
-        self.len = len;
-    }
-
-    /// 足りなければ 0 で伸ばす。
-    fn grow(&mut self, len: usize) {
-        if self.len < len {
-            *self = Self::zeros(len);
-        }
-    }
-}
-
-impl From<&[f32]> for Buf {
-    fn from(x: &[f32]) -> Self {
-        let mut buf = Self::zeros(x.len());
-        buf.copy_from_slice(x);
-        buf
-    }
-}
-
-impl std::ops::Deref for Buf {
-    type Target = [f32];
-    fn deref(&self) -> &[f32] {
-        &bytemuck::cast_slice(&self.lines)[..self.len]
-    }
-}
-
-impl std::ops::DerefMut for Buf {
-    fn deref_mut(&mut self) -> &mut [f32] {
-        &mut bytemuck::cast_slice_mut(&mut self.lines)[..self.len]
-    }
-}
+use crate::simd::{Buf, Job, Lane, Simd};
 
 /// 左右に付ける 0 の画素の数。
 pub const PAD: usize = 4;
@@ -104,240 +47,6 @@ impl Plane {
             row[..PAD * self.c].fill(0.0);
             row[(PAD + self.w) * self.c..].fill(0.0);
         }
-    }
-}
-
-/// 使う命令。[`Simd::best`] で、この CPU で一番速いものを選ぶ。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Simd {
-    Avx512,
-    Avx2,
-    Neon,
-    Scalar,
-}
-
-impl Simd {
-    pub fn best() -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx512f") {
-                return Self::Avx512;
-            }
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                return Self::Avx2;
-            }
-        }
-        if cfg!(target_arch = "aarch64") { Self::Neon } else { Self::Scalar }
-    }
-
-    /// この CPU で使えるか。
-    pub fn available(self) -> bool {
-        match Self::best() {
-            Self::Avx512 => self != Self::Neon,
-            best => self == best || self == Self::Scalar,
-        }
-    }
-
-    /// まとめて計算するチャンネルの数。
-    fn lanes(self) -> usize {
-        if self == Self::Avx512 { 32 } else { 16 }
-    }
-}
-
-/// SIMD のレジスタ1本ぶんの f32。
-trait Lane: Copy {
-    /// # Safety
-    /// `p` から1本ぶんが読めること。この命令のある CPU で呼ぶこと。
-    unsafe fn load(p: *const f32) -> Self;
-    /// # Safety
-    /// `p` に1本ぶんが書けること。この命令のある CPU で呼ぶこと。
-    unsafe fn store(self, p: *mut f32);
-    /// # Safety
-    /// この命令のある CPU で呼ぶこと。
-    unsafe fn splat(v: f32) -> Self;
-    /// `self + a * b`。
-    /// # Safety
-    /// この命令のある CPU で呼ぶこと。
-    unsafe fn add_mul(self, a: Self, b: Self) -> Self;
-    /// # Safety
-    /// この命令のある CPU で呼ぶこと。
-    unsafe fn add(self, a: Self) -> Self;
-    /// # Safety
-    /// この命令のある CPU で呼ぶこと。
-    unsafe fn sub(self, a: Self) -> Self;
-    /// 大きいほう。
-    /// # Safety
-    /// この命令のある CPU で呼ぶこと。
-    unsafe fn max(self, a: Self) -> Self;
-    /// `v > 0 ? v : slope * v`(`slope` は 0 以上 1 以下)。
-    /// # Safety
-    /// この命令のある CPU で呼ぶこと。
-    #[inline(always)]
-    unsafe fn leaky(self, slope: Self) -> Self {
-        // SAFETY: 呼び出し側の約束どおり。
-        unsafe { self.max(Self::splat(0.0).add_mul(self, slope)) }
-    }
-    /// 全部の要素の和。
-    /// # Safety
-    /// この命令のある CPU で呼ぶこと。
-    unsafe fn sum(self) -> f32;
-    /// 1本に入る数。
-    const WIDTH: usize;
-}
-
-#[cfg(target_arch = "x86_64")]
-mod x86 {
-    use std::arch::x86_64::*;
-
-    impl super::Lane for __m512 {
-        const WIDTH: usize = 16;
-        #[inline(always)]
-        unsafe fn load(p: *const f32) -> Self {
-            unsafe { _mm512_loadu_ps(p) }
-        }
-        #[inline(always)]
-        unsafe fn store(self, p: *mut f32) {
-            unsafe { _mm512_storeu_ps(p, self) }
-        }
-        #[inline(always)]
-        unsafe fn splat(v: f32) -> Self {
-            unsafe { _mm512_set1_ps(v) }
-        }
-        #[inline(always)]
-        unsafe fn add_mul(self, a: Self, b: Self) -> Self {
-            unsafe { _mm512_fmadd_ps(a, b, self) }
-        }
-        #[inline(always)]
-        unsafe fn add(self, a: Self) -> Self {
-            unsafe { _mm512_add_ps(self, a) }
-        }
-        #[inline(always)]
-        unsafe fn sub(self, a: Self) -> Self {
-            unsafe { _mm512_sub_ps(self, a) }
-        }
-        #[inline(always)]
-        unsafe fn max(self, a: Self) -> Self {
-            unsafe { _mm512_max_ps(self, a) }
-        }
-        #[inline(always)]
-        unsafe fn sum(self) -> f32 {
-            unsafe { _mm512_reduce_add_ps(self) }
-        }
-    }
-
-    impl super::Lane for __m256 {
-        const WIDTH: usize = 8;
-        #[inline(always)]
-        unsafe fn load(p: *const f32) -> Self {
-            unsafe { _mm256_loadu_ps(p) }
-        }
-        #[inline(always)]
-        unsafe fn store(self, p: *mut f32) {
-            unsafe { _mm256_storeu_ps(p, self) }
-        }
-        #[inline(always)]
-        unsafe fn splat(v: f32) -> Self {
-            unsafe { _mm256_set1_ps(v) }
-        }
-        #[inline(always)]
-        unsafe fn add_mul(self, a: Self, b: Self) -> Self {
-            unsafe { _mm256_fmadd_ps(a, b, self) }
-        }
-        #[inline(always)]
-        unsafe fn add(self, a: Self) -> Self {
-            unsafe { _mm256_add_ps(self, a) }
-        }
-        #[inline(always)]
-        unsafe fn sub(self, a: Self) -> Self {
-            unsafe { _mm256_sub_ps(self, a) }
-        }
-        #[inline(always)]
-        unsafe fn max(self, a: Self) -> Self {
-            unsafe { _mm256_max_ps(self, a) }
-        }
-        #[inline(always)]
-        unsafe fn sum(self) -> f32 {
-            let v: [f32; 8] = unsafe { std::mem::transmute(self) };
-            v.iter().sum()
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-mod arm {
-    use std::arch::aarch64::*;
-
-    impl super::Lane for float32x4_t {
-        const WIDTH: usize = 4;
-        #[inline(always)]
-        unsafe fn load(p: *const f32) -> Self {
-            unsafe { vld1q_f32(p) }
-        }
-        #[inline(always)]
-        unsafe fn store(self, p: *mut f32) {
-            unsafe { vst1q_f32(p, self) }
-        }
-        #[inline(always)]
-        unsafe fn splat(v: f32) -> Self {
-            unsafe { vdupq_n_f32(v) }
-        }
-        #[inline(always)]
-        unsafe fn add_mul(self, a: Self, b: Self) -> Self {
-            unsafe { vfmaq_f32(self, a, b) }
-        }
-        #[inline(always)]
-        unsafe fn add(self, a: Self) -> Self {
-            unsafe { vaddq_f32(self, a) }
-        }
-        #[inline(always)]
-        unsafe fn sub(self, a: Self) -> Self {
-            unsafe { vsubq_f32(self, a) }
-        }
-        #[inline(always)]
-        unsafe fn max(self, a: Self) -> Self {
-            unsafe { vmaxq_f32(self, a) }
-        }
-        #[inline(always)]
-        unsafe fn sum(self) -> f32 {
-            unsafe { vaddvq_f32(self) }
-        }
-    }
-}
-
-/// SIMD のない CPU 用。
-impl Lane for f32 {
-    const WIDTH: usize = 1;
-    #[inline(always)]
-    unsafe fn load(p: *const f32) -> Self {
-        unsafe { *p }
-    }
-    #[inline(always)]
-    unsafe fn store(self, p: *mut f32) {
-        unsafe { *p = self }
-    }
-    #[inline(always)]
-    unsafe fn splat(v: f32) -> Self {
-        v
-    }
-    #[inline(always)]
-    unsafe fn add_mul(self, a: Self, b: Self) -> Self {
-        self + a * b
-    }
-    #[inline(always)]
-    unsafe fn add(self, a: Self) -> Self {
-        self + a
-    }
-    #[inline(always)]
-    unsafe fn sub(self, a: Self) -> Self {
-        self - a
-    }
-    #[inline(always)]
-    unsafe fn max(self, a: Self) -> Self {
-        f32::max(self, a)
-    }
-    #[inline(always)]
-    unsafe fn sum(self) -> f32 {
-        self
     }
 }
 
@@ -706,44 +415,20 @@ pub struct Direct {
     bwd: Op,
 }
 
-/// `Op::run` を、その CPU の命令を使ってよい関数の中で呼ぶ。
-macro_rules! with_simd {
-    ($simd:expr, $op:expr, $rows:expr, $x:expr, $y:expr) => {{
-        #[cfg(target_arch = "x86_64")]
-        {
-            #[target_feature(enable = "avx512f")]
-            unsafe fn avx512(
-                op: &Op,
-                f: impl Fn(usize, usize) -> Option<usize>,
-                x: (&[f32], Plane),
-                y: (&mut [f32], Plane),
-            ) {
-                unsafe { op.run::<std::arch::x86_64::__m512, 2>(f, x, y) }
-            }
-            #[target_feature(enable = "avx2,fma")]
-            unsafe fn avx2(
-                op: &Op,
-                f: impl Fn(usize, usize) -> Option<usize>,
-                x: (&[f32], Plane),
-                y: (&mut [f32], Plane),
-            ) {
-                unsafe { op.run::<std::arch::x86_64::__m256, 2>(f, x, y) }
-            }
-            // SAFETY: `Direct::new` で、この CPU にある命令だけを選んでいる。
-            match $simd {
-                Simd::Avx512 => return unsafe { avx512($op, $rows, $x, $y) },
-                Simd::Avx2 => return unsafe { avx2($op, $rows, $x, $y) },
-                _ => {}
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        if $simd == Simd::Neon {
-            // SAFETY: NEON は aarch64 に必ずある。
-            return unsafe { $op.run::<std::arch::aarch64::float32x4_t, 4>($rows, $x, $y) };
-        }
-        // SAFETY: 特別な命令は使わない。
-        unsafe { $op.run::<f32, 16>($rows, $x, $y) }
-    }};
+/// `Op::run` の呼び出し1回ぶん。
+struct Pass<'a, F> {
+    op: &'a Op,
+    rows: F,
+    x: (&'a [f32], Plane),
+    y: (&'a mut [f32], Plane),
+}
+
+impl<F: Fn(usize, usize) -> Option<usize>> Job for Pass<'_, F> {
+    #[inline(always)]
+    unsafe fn run<V: Lane, const N: usize>(self) {
+        // SAFETY: 呼び出し側の約束どおり。
+        unsafe { self.op.run::<V, N>(self.rows, self.x, self.y) }
+    }
 }
 
 impl Direct {
@@ -842,7 +527,7 @@ impl Direct {
         let (xs, ys) = self.planes(hw);
         let (h, pad, stride) = (xs.h, self.pad.0, self.stride.0);
         let rows = move |oy: usize, ky: usize| (oy * stride + ky).checked_sub(pad).filter(|iy| *iy < h);
-        with_simd!(self.simd, &self.fwd, rows, (x, xs), (y, ys))
+        self.simd.run(Pass { op: &self.fwd, rows, x: (x, xs), y: (y, ys) })
     }
 
     /// 出力側の勾配 `dy` から、入力側の勾配 `dx` を求める。`dy` の余白は 0 にしておくこと。`dx` の余白には触らない。
@@ -853,6 +538,6 @@ impl Direct {
             let at = (iy + pad).checked_sub(ky)?;
             (at.is_multiple_of(stride) && at / stride < h).then_some(at / stride)
         };
-        with_simd!(self.simd, &self.bwd, rows, (dy, ys), (dx, xs))
+        self.simd.run(Pass { op: &self.bwd, rows, x: (dy, ys), y: (dx, xs) })
     }
 }

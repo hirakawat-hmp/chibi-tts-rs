@@ -10,8 +10,9 @@ use rayon::prelude::*;
 
 use crate::Rng;
 use crate::conv::Conv;
-use crate::direct::{Buf, Direct, Plane, Simd};
+use crate::direct::{Direct, Plane};
 use crate::fixture::Fixture;
+use crate::simd::{Buf, Simd};
 use crate::stft::{Spectrum, Stft};
 
 pub const SLOPE: f32 = 0.1;

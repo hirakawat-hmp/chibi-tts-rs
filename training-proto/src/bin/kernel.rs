@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 use tts_train_proto::conv::Conv;
-use tts_train_proto::direct::{Buf, Direct, PAD, Plane, Simd};
+use tts_train_proto::direct::{Direct, PAD, Plane};
+use tts_train_proto::simd::{Buf, Simd};
 
 struct Case {
     conv: Conv,

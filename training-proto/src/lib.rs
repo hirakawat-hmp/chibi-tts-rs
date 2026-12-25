@@ -8,11 +8,13 @@
 pub mod block;
 pub mod conv;
 pub mod critics;
+pub mod dense;
 pub mod direct;
 pub mod fixture;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod mm;
+pub mod simd;
 pub mod stft;
 
 /// 計測用の重みと入力を作る、小さな乱数(xorshift)。値は時間に影響しない。

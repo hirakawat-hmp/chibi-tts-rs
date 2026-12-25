@@ -4,12 +4,18 @@
 //! 発話は1本ずつ自分の長さで計算するので、長さをそろえるための詰め物が要らない。定義は chibi-tts の `model.py`、
 //! 差分の入れ方は LoRA の試作の `common.py`。dropout は入れていない。
 
+use std::sync::Mutex;
+
 use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::Rng;
+use crate::dense::{
+    COLUMNS, Left, Packed, Right, depthwise, gelu, mul, norm, norm_back, softmax, softmax_back,
+};
 use crate::fixture::Fixture;
 use crate::mm::mm;
+use crate::simd::{Buf, Simd};
 
 const EPS: f32 = 1e-5;
 
@@ -47,6 +53,10 @@ pub struct Block {
     pub depthwise_d: Vec<f32>,
     pub expand: Linear,
     pub project: Linear,
+    /// 使う命令。
+    pub simd: Simd,
+    /// 使い終わった作業用の場所。次の発話で使い回す。
+    spare: Mutex<Vec<Work>>,
 }
 
 #[derive(Default)]
@@ -111,263 +121,333 @@ impl Grads {
     }
 }
 
-fn column_sums(x: &[f32], width: usize) -> Vec<f32> {
-    let mut sums = vec![0.0; width];
-    for row in x.chunks_exact(width) {
-        sums.iter_mut().zip(row).for_each(|(s, v)| *s += v);
-    }
-    sums
+fn add(a: &[f32], b: &[f32]) -> Vec<f32> {
+    a.iter().zip(b).map(|(a, b)| a + b).collect()
+}
+
+/// 全結合の層の、1ステップのあいだ変わらないもの。差分を足し終えた重みを、行列積が読む順に並べておく。
+///
+/// 土台は固定でも `A` と `B` は毎ステップ変わるので、ステップごとに作り直す。フレームごとに `B A` を別に掛けるより安い。
+struct Ready {
+    /// `W + BA`。順伝播用 `[inp][out]` と、逆伝播用 `[out][inp]`。
+    forward: Packed,
+    backward: Packed,
+    /// `A` と `B`。`[inp][rank]` と `[out][rank]`。
+    a: Packed,
+    b: Packed,
+    /// `bias + d`。
+    shift: Vec<f32>,
 }
 
 impl Linear {
-    /// 出力 `[t, out]` と、逆伝播で使い回す `x Aᵀ`(`[t, rank]`)。
-    fn forward(&self, x: &[f32], t: usize) -> (Vec<f32>, Vec<f32>) {
-        let mut y = vec![0.0; t * self.out];
-        for row in y.chunks_exact_mut(self.out) {
-            row.iter_mut().zip(&self.bias).zip(&self.d).for_each(|((y, b), d)| *y = b + d);
-        }
-        mm(1.0, x, (t, self.inp), false, &self.w, (self.out, self.inp), true, 1.0, &mut y);
-        let mut low = vec![0.0; t * self.rank];
-        mm(1.0, x, (t, self.inp), false, &self.a, (self.rank, self.inp), true, 0.0, &mut low);
-        mm(1.0, &low, (t, self.rank), false, &self.b, (self.out, self.rank), true, 1.0, &mut y);
-        (y, low)
-    }
-
-    /// 入力側の勾配と、差分の勾配。土台の行列 `W` の勾配は作らない。
-    fn backward(&self, dy: &[f32], x: &[f32], low: &[f32], t: usize) -> (Vec<f32>, LinearGrad) {
-        let mut through = vec![0.0; t * self.rank]; // dy B
-        mm(1.0, dy, (t, self.out), false, &self.b, (self.out, self.rank), false, 0.0, &mut through);
-        let mut dx = vec![0.0; t * self.inp];
-        mm(1.0, dy, (t, self.out), false, &self.w, (self.out, self.inp), false, 0.0, &mut dx);
-        mm(1.0, &through, (t, self.rank), false, &self.a, (self.rank, self.inp), false, 1.0, &mut dx);
-        let mut grad = LinearGrad {
-            a: vec![0.0; self.rank * self.inp],
-            b: vec![0.0; self.out * self.rank],
-            d: column_sums(dy, self.out),
+    fn prepare(&self, simd: Simd) -> Ready {
+        let (out, inp, rank) = (self.out, self.inp, self.rank);
+        assert!(rank < COLUMNS, "rank は {} までです", COLUMNS - 1);
+        let mut w = self.w.clone();
+        mm(1.0, &self.b, (out, rank), false, &self.a, (rank, inp), false, 1.0, &mut w);
+        let mut ready = Ready {
+            forward: Packed::default(),
+            backward: Packed::default(),
+            a: Packed::default(),
+            b: Packed::default(),
+            shift: add(&self.bias, &self.d),
         };
-        mm(1.0, &through, (t, self.rank), true, x, (t, self.inp), false, 0.0, &mut grad.a);
-        mm(1.0, dy, (t, self.out), true, low, (t, self.rank), false, 0.0, &mut grad.b);
-        (dx, grad)
+        ready.forward.fill(&w, (inp, out), simd.lanes(), |i, o| o * inp + i);
+        ready.backward.fill(&w, (out, inp), simd.lanes(), |o, i| o * inp + i);
+        ready.a.fill(&self.a, (inp, rank), COLUMNS, |i, r| r * inp + i);
+        ready.b.fill(&self.b, (out, rank), COLUMNS, |o, r| o * rank + r);
+        ready
+    }
+
+    /// 出力 `[t, out]` を求める。
+    fn forward(&self, simd: Simd, ready: &Ready, x: &[f32], t: usize, y: &mut Buf) {
+        y.reshape(t * self.out);
+        let size = (t, self.inp, self.out);
+        mul(simd, rows(x, self.inp), ready.forward.right(), &ready.shift, y, size);
+    }
+
+    /// 入力側の勾配を `dx` に書き、差分の勾配を返す。土台の行列 `W` の勾配は作らない。
+    #[allow(clippy::too_many_arguments)]
+    fn backward(
+        &self,
+        simd: Simd,
+        ready: &Ready,
+        dy: &[f32],
+        x: &[f32],
+        t: usize,
+        dx: &mut Buf,
+        (low, through): (&mut Buf, &mut Buf),
+    ) -> LinearGrad {
+        let (out, inp, rank) = (self.out, self.inp, self.rank);
+        dx.reshape(t * inp);
+        mul(simd, rows(dy, out), ready.backward.right(), &[], dx, (t, out, inp));
+        low.reshape(t * COLUMNS);
+        through.reshape(t * COLUMNS);
+        mul(simd, rows(x, inp), ready.a.right(), &[], low, (t, inp, COLUMNS));
+        mul(simd, rows(dy, out), ready.b.right(), &[], through, (t, out, COLUMNS));
+        // `dy` の列ごとの和(`d` の勾配)も、1 だけの列を足して一緒に求める。
+        low.iter_mut().skip(rank).step_by(COLUMNS).for_each(|v| *v = 1.0);
+        let mut a = vec![0.0; rank * inp];
+        mul(simd, columns(through, COLUMNS), plain(x, inp), &[], &mut a, (rank, t, inp));
+        let mut sums = vec![0.0; (rank + 1) * out];
+        mul(simd, columns(low, COLUMNS), plain(dy, out), &[], &mut sums, (rank + 1, t, out));
+        let b = (0..out * rank).map(|i| sums[(i % rank) * out + i / rank]).collect();
+        LinearGrad { a, b, d: sums.split_off(rank * out) }
     }
 }
 
-impl Norm {
-    /// 出力と、正規化した値、行ごとの `1 / sqrt(分散 + eps)`。
-    fn forward(&self, x: &[f32], c: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let (mut y, mut unit, mut inverse) =
-            (vec![0.0; x.len()], vec![0.0; x.len()], Vec::with_capacity(x.len() / c));
-        for ((row, y), unit) in x.chunks_exact(c).zip(y.chunks_exact_mut(c)).zip(unit.chunks_exact_mut(c)) {
-            let mean = row.iter().sum::<f32>() / c as f32;
-            let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / c as f32;
-            let inv = 1.0 / (variance + EPS).sqrt();
-            for i in 0..c {
-                unit[i] = (row[i] - mean) * inv;
-                y[i] = unit[i] * (self.w[i] + self.dw[i]) + self.bias[i] + self.d[i];
-            }
-            inverse.push(inv);
-        }
-        (y, unit, inverse)
-    }
-
-    fn backward(&self, dy: &[f32], unit: &[f32], inverse: &[f32], c: usize) -> (Vec<f32>, NormGrad) {
-        let mut dx = vec![0.0; dy.len()];
-        let mut grad = NormGrad { dw: vec![0.0; c], d: vec![0.0; c] };
-        let mut scaled = vec![0.0; c];
-        for (((dy, unit), inv), dx) in
-            dy.chunks_exact(c).zip(unit.chunks_exact(c)).zip(inverse).zip(dx.chunks_exact_mut(c))
-        {
-            let (mut mean, mut along) = (0.0, 0.0);
-            for i in 0..c {
-                grad.dw[i] += dy[i] * unit[i];
-                grad.d[i] += dy[i];
-                scaled[i] = dy[i] * (self.w[i] + self.dw[i]);
-                mean += scaled[i];
-                along += scaled[i] * unit[i];
-            }
-            let (mean, along) = (mean / c as f32, along / c as f32);
-            for i in 0..c {
-                dx[i] = inv * (scaled[i] - mean - unit[i] * along);
-            }
-        }
-        (dx, grad)
-    }
+/// `[行][width]` をそのまま左側に使う。
+fn rows(x: &[f32], width: usize) -> Left<'_> {
+    Left { x, row: width, step: 1 }
 }
 
-fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + libm::erff(x * std::f32::consts::FRAC_1_SQRT_2))
+/// `[行][width]` を転置して左側に使う。
+fn columns(x: &[f32], width: usize) -> Left<'_> {
+    Left { x, row: 1, step: width }
 }
 
-fn gelu_slope(x: f32) -> f32 {
-    0.5 * (1.0 + libm::erff(x * std::f32::consts::FRAC_1_SQRT_2)) + x * (-0.5 * x * x).exp() * 0.398_942_3
+/// `[行][width]` をそのまま右側に使う。
+fn plain(w: &[f32], width: usize) -> Right<'_> {
+    Right { w, step: width, panel: 1 }
 }
 
-/// 回転の位置符号の表。`[t][width / 2]` の cos と sin。
-fn rotary(t: usize, width: usize) -> (Vec<f32>, Vec<f32>) {
-    let half = width / 2;
-    let (mut cos, mut sin) = (Vec::with_capacity(t * half), Vec::with_capacity(t * half));
-    for position in 0..t {
-        for i in 0..half {
-            let angle = position as f32 / 10000f32.powf(2.0 * i as f32 / width as f32);
-            cos.push(angle.cos());
-            sin.push(angle.sin());
-        }
+/// 1ステップのあいだ変わらないもの。
+struct Prepared {
+    qkv: Ready,
+    out: Ready,
+    expand: Ready,
+    project: Ready,
+    /// 正規化の (倍率、加算)。
+    norm1: (Vec<f32>, Vec<f32>),
+    norm2: (Vec<f32>, Vec<f32>),
+    depthwise_shift: Vec<f32>,
+    /// 逆伝播用に、前後を逆にした重み。
+    depthwise_back: Vec<f32>,
+    /// 回転の位置符号の表。`[t][width / 2]` の cos と sin。
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+/// 注意機構の頭1つぶん。どれも `[t][width]` で、`p` だけ `[t][t を切り上げた数]`。
+#[derive(Default)]
+struct Head {
+    q: Buf,
+    k: Buf,
+    v: Buf,
+    p: Buf,
+    o: Buf,
+}
+
+/// 発話1本を計算するときの、作業用の場所。
+#[derive(Default)]
+struct Work {
+    heads: Vec<Head>,
+    packed: Packed,
+    n1: Buf,
+    unit1: Buf,
+    inverse1: Vec<f32>,
+    qkv: Buf,
+    mixed: Buf,
+    attended: Buf,
+    /// 前後に `kernel / 2` 行の 0 が付く。
+    n2: Buf,
+    unit2: Buf,
+    inverse2: Vec<f32>,
+    local: Buf,
+    /// 順伝播のあとは GELU の傾きが入る。
+    expanded: Buf,
+    active: Buf,
+    projected: Buf,
+    d_expanded: Buf,
+    /// 前後に `kernel / 2` 行の 0 が付く。
+    d_local: Buf,
+    d: Buf,
+    d_qkv: Buf,
+    d_o: Buf,
+    d_p: Buf,
+    d_q: Buf,
+    d_k: Buf,
+    d_v: Buf,
+    low: Buf,
+    through: Buf,
+}
+
+/// 隣り合う2つずつを回転させ、`scale` を掛ける。
+fn rotate(from: &[f32], to: &mut [f32], (cos, sin): (&[f32], &[f32]), sign: f32, scale: f32) {
+    for (((from, to), cos), sin) in from.chunks_exact(2).zip(to.chunks_exact_mut(2)).zip(cos).zip(sin) {
+        let sin = sign * sin;
+        to[0] = scale * (from[0] * cos - from[1] * sin);
+        to[1] = scale * (from[0] * sin + from[1] * cos);
     }
-    (cos, sin)
 }
 
 impl Block {
+    fn prepare(&self, t: usize) -> Prepared {
+        let half = self.channels / self.heads / 2;
+        let speeds: Vec<f32> = (0..half).map(|i| 10000f32.powf(i as f32 / half as f32)).collect();
+        let angles = (0..t).flat_map(|p| speeds.iter().map(move |s| p as f32 / s));
+        let (sin, cos) = angles.map(f32::sin_cos).unzip();
+        let sums = |n: &Norm| (add(&n.w, &n.dw), add(&n.bias, &n.d));
+        Prepared {
+            qkv: self.qkv.prepare(self.simd),
+            out: self.out.prepare(self.simd),
+            expand: self.expand.prepare(self.simd),
+            project: self.project.prepare(self.simd),
+            norm1: sums(&self.norm1),
+            norm2: sums(&self.norm2),
+            depthwise_shift: add(&self.depthwise_bias, &self.depthwise_d),
+            depthwise_back: self.depthwise.rchunks_exact(self.channels).flatten().copied().collect(),
+            cos,
+            sin,
+        }
+    }
+
     /// `x` は `[t, channels]`。出力と、出力側の勾配 `dy` に対する入力側の勾配、差分の勾配を返す。
     pub fn forward_backward(&self, x: &[f32], dy: &[f32]) -> (Vec<f32>, Vec<f32>, Grads) {
-        let (c, heads) = (self.channels, self.heads);
-        let (t, width) = (x.len() / c, c / heads);
-        let scale = 1.0 / (width as f32).sqrt();
+        self.pass(&self.prepare(x.len() / self.channels), x, dy)
+    }
+
+    fn pass(&self, ready: &Prepared, x: &[f32], dy: &[f32]) -> (Vec<f32>, Vec<f32>, Grads) {
+        let mut work = self.spare.lock().unwrap().pop().unwrap_or_default();
+        let w = &mut work;
+        let (simd, c) = (self.simd, self.channels);
+        let t = x.len() / c;
+        let pad = self.kernel / 2 * c;
 
         // ---- 順伝播: 注意機構
-        let (n1, unit1, inverse1) = self.norm1.forward(x, c);
-        let (qkv, qkv_low) = self.qkv.forward(&n1, t);
-        let (cos, sin) = rotary(t, width);
-        // 頭ごとに [t, width] へ取り出す。q と k は回転させる。
-        let take = |part: usize, head: usize, rotate: bool| {
-            let mut m = vec![0.0; t * width];
-            for (row, (source, (cos, sin))) in m.chunks_exact_mut(width).zip(
-                qkv.chunks_exact(3 * c).zip(cos.chunks_exact(width / 2).zip(sin.chunks_exact(width / 2))),
-            ) {
-                let source = &source[part * c + head * width..][..width];
-                if rotate {
-                    for i in 0..width / 2 {
-                        let (a, b) = (source[2 * i], source[2 * i + 1]);
-                        row[2 * i] = a * cos[i] - b * sin[i];
-                        row[2 * i + 1] = a * sin[i] + b * cos[i];
-                    }
-                } else {
-                    row.copy_from_slice(source);
-                }
-            }
-            m
-        };
-        let mut mixed = vec![0.0; t * c];
-        let mut kept = Vec::with_capacity(heads);
-        for head in 0..heads {
-            let (q, k, v) = (take(0, head, true), take(1, head, true), take(2, head, false));
-            let mut p = vec![0.0; t * t];
-            mm(scale, &q, (t, width), false, &k, (t, width), true, 0.0, &mut p);
-            for row in p.chunks_exact_mut(t) {
-                let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0;
-                for v in row.iter_mut() {
-                    *v = (*v - top).exp();
-                    sum += *v;
-                }
-                row.iter_mut().for_each(|v| *v /= sum);
-            }
-            let mut o = vec![0.0; t * width];
-            mm(1.0, &p, (t, t), false, &v, (t, width), false, 0.0, &mut o);
-            for (row, o) in mixed.chunks_exact_mut(c).zip(o.chunks_exact(width)) {
-                row[head * width..][..width].copy_from_slice(o);
-            }
-            kept.push((q, k, v, p));
-        }
-        let (attended, out_low) = self.out.forward(&mixed, t);
-        let x1: Vec<f32> = x.iter().zip(&attended).map(|(a, b)| a + b).collect();
+        w.n1.reshape(t * c);
+        w.unit1.reshape(t * c);
+        let (gain1, shift1) = &ready.norm1;
+        norm(simd, x, (gain1, shift1), EPS, &mut w.n1, &mut w.unit1, &mut w.inverse1);
+        self.qkv.forward(simd, &ready.qkv, &w.n1, t, &mut w.qkv);
+        self.attention(ready, w, t);
+        self.out.forward(simd, &ready.out, &w.mixed, t, &mut w.attended);
+        let x1 = add(x, &w.attended);
 
         // ---- 順伝播: 畳み込みと全結合
-        let (n2, unit2, inverse2) = self.norm2.forward(&x1, c);
-        let pad = self.kernel / 2;
-        let mut local = vec![0.0; t * c];
-        for row in local.chunks_exact_mut(c) {
-            row.iter_mut()
-                .zip(&self.depthwise_bias)
-                .zip(&self.depthwise_d)
-                .for_each(|((y, b), d)| *y = b + d);
-        }
-        for (k, weight) in self.depthwise.chunks_exact(c).enumerate() {
-            for i in (pad.saturating_sub(k))..t.min(t + pad - k) {
-                let source = &n2[(i + k - pad) * c..][..c];
-                local[i * c..][..c].iter_mut().zip(source).zip(weight).for_each(|((y, x), w)| *y += x * w);
-            }
-        }
-        let (expanded, expand_low) = self.expand.forward(&local, t);
-        let active: Vec<f32> = expanded.iter().map(|v| gelu(*v)).collect();
-        let (projected, project_low) = self.project.forward(&active, t);
-        let y: Vec<f32> = x1.iter().zip(&projected).map(|(a, b)| a + b).collect();
+        w.n2.reshape(t * c + 2 * pad);
+        w.unit2.reshape(t * c);
+        w.n2[..pad].fill(0.0);
+        w.n2[pad + t * c..].fill(0.0);
+        let (gain2, shift2) = &ready.norm2;
+        norm(simd, &x1, (gain2, shift2), EPS, &mut w.n2[pad..][..t * c], &mut w.unit2, &mut w.inverse2);
+        w.local.reshape(t * c);
+        depthwise(simd, &w.n2, &self.depthwise, &ready.depthwise_shift, &mut w.local);
+        self.expand.forward(simd, &ready.expand, &w.local, t, &mut w.expanded);
+        w.active.reshape(w.expanded.len());
+        gelu(simd, &mut w.expanded, &mut w.active);
+        self.project.forward(simd, &ready.project, &w.active, t, &mut w.projected);
+        let y = add(&x1, &w.projected);
 
         // ---- 逆伝播: 全結合と畳み込み
         let mut grads = Grads::default();
-        let (mut d, grad) = self.project.backward(dy, &active, &project_low, t);
-        grads.project = grad;
-        d.iter_mut().zip(&expanded).for_each(|(d, e)| *d *= gelu_slope(*e));
-        let (d_local, grad) = self.expand.backward(&d, &local, &expand_low, t);
-        grads.expand = grad;
-        grads.depthwise_d = column_sums(&d_local, c);
-        let mut d_n2 = vec![0.0; t * c];
-        for (k, weight) in self.depthwise.chunks_exact(c).enumerate() {
-            for i in (pad.saturating_sub(k))..t.min(t + pad - k) {
-                let source = &d_local[i * c..][..c];
-                d_n2[(i + k - pad) * c..][..c]
-                    .iter_mut()
-                    .zip(source)
-                    .zip(weight)
-                    .for_each(|((y, x), w)| *y += x * w);
-            }
+        let small = (&mut w.low, &mut w.through);
+        grads.project =
+            self.project.backward(simd, &ready.project, dy, &w.active, t, &mut w.d_expanded, small);
+        w.d_expanded.iter_mut().zip(&w.expanded[..]).for_each(|(d, slope)| *d *= slope);
+        let small = (&mut w.low, &mut w.through);
+        grads.expand = self.expand.backward(simd, &ready.expand, &w.d_expanded, &w.local, t, &mut w.d, small);
+        w.d_local.reshape(t * c + 2 * pad);
+        w.d_local[..pad].fill(0.0);
+        w.d_local[pad + t * c..].fill(0.0);
+        w.d_local[pad..][..t * c].copy_from_slice(&w.d);
+        grads.depthwise_d = vec![0.0; c];
+        for row in w.d.chunks_exact(c) {
+            grads.depthwise_d.iter_mut().zip(row).for_each(|(s, v)| *s += v);
         }
-        let (d_x1, grad) = self.norm2.backward(&d_n2, &unit2, &inverse2, c);
-        grads.norm2 = grad;
-        let d_x1: Vec<f32> = d_x1.iter().zip(dy).map(|(a, b)| a + b).collect();
+        depthwise(simd, &w.d_local, &ready.depthwise_back, &vec![0.0; c], &mut w.d);
+        grads.norm2 = NormGrad { dw: vec![0.0; c], d: vec![0.0; c] };
+        let into = (&mut grads.norm2.dw[..], &mut grads.norm2.d[..]);
+        norm_back(simd, &mut w.d, gain2, &w.unit2, &w.inverse2, into);
+        let d_x1 = add(&w.d, dy);
 
         // ---- 逆伝播: 注意機構
-        let (d_mixed, grad) = self.out.backward(&d_x1, &mixed, &out_low, t);
-        grads.out = grad;
-        let mut d_qkv = vec![0.0; t * 3 * c];
-        let put = |d_qkv: &mut [f32], part: usize, head: usize, m: &[f32], rotate: bool| {
-            for (row, (target, (cos, sin))) in m.chunks_exact(width).zip(
-                d_qkv
-                    .chunks_exact_mut(3 * c)
-                    .zip(cos.chunks_exact(width / 2).zip(sin.chunks_exact(width / 2))),
-            ) {
-                let target = &mut target[part * c + head * width..][..width];
-                if rotate {
-                    for i in 0..width / 2 {
-                        let (a, b) = (row[2 * i], row[2 * i + 1]);
-                        target[2 * i] = a * cos[i] + b * sin[i];
-                        target[2 * i + 1] = b * cos[i] - a * sin[i];
-                    }
-                } else {
-                    target.copy_from_slice(row);
-                }
-            }
-        };
-        for (head, (q, k, v, p)) in kept.iter().enumerate() {
-            let mut d_o = vec![0.0; t * width];
-            for (row, d) in d_mixed.chunks_exact(c).zip(d_o.chunks_exact_mut(width)) {
-                d.copy_from_slice(&row[head * width..][..width]);
-            }
-            let mut d_v = vec![0.0; t * width];
-            mm(1.0, p, (t, t), true, &d_o, (t, width), false, 0.0, &mut d_v);
-            let mut d_p = vec![0.0; t * t];
-            mm(1.0, &d_o, (t, width), false, v, (t, width), true, 0.0, &mut d_p);
-            // softmax を戻す: p ⊙ (dp − Σ dp ⊙ p)。
-            for (d, p) in d_p.chunks_exact_mut(t).zip(p.chunks_exact(t)) {
-                let dot: f32 = d.iter().zip(p).map(|(a, b)| a * b).sum();
-                d.iter_mut().zip(p).for_each(|(d, p)| *d = p * (*d - dot));
-            }
-            let (mut d_q, mut d_k) = (vec![0.0; t * width], vec![0.0; t * width]);
-            mm(scale, &d_p, (t, t), false, k, (t, width), false, 0.0, &mut d_q);
-            mm(scale, &d_p, (t, t), true, q, (t, width), false, 0.0, &mut d_k);
-            put(&mut d_qkv, 0, head, &d_q, true);
-            put(&mut d_qkv, 1, head, &d_k, true);
-            put(&mut d_qkv, 2, head, &d_v, false);
-        }
-        let (d_n1, grad) = self.qkv.backward(&d_qkv, &n1, &qkv_low, t);
-        grads.qkv = grad;
-        let (d_x, grad) = self.norm1.backward(&d_n1, &unit1, &inverse1, c);
-        grads.norm1 = grad;
-        let d_x = d_x.iter().zip(&d_x1).map(|(a, b)| a + b).collect();
+        let small = (&mut w.low, &mut w.through);
+        grads.out = self.out.backward(simd, &ready.out, &d_x1, &w.mixed, t, &mut w.d, small);
+        self.attention_back(ready, w, t);
+        let small = (&mut w.low, &mut w.through);
+        grads.qkv = self.qkv.backward(simd, &ready.qkv, &w.d_qkv, &w.n1, t, &mut w.d, small);
+        grads.norm1 = NormGrad { dw: vec![0.0; c], d: vec![0.0; c] };
+        let into = (&mut grads.norm1.dw[..], &mut grads.norm1.d[..]);
+        norm_back(simd, &mut w.d, gain1, &w.unit1, &w.inverse1, into);
+        let d_x = add(&w.d, &d_x1);
+        self.spare.lock().unwrap().push(work);
         (y, d_x, grads)
+    }
+
+    /// `w.qkv` から `w.mixed` を求める。頭ごとの値は、逆伝播のために `w.heads` に残す。
+    fn attention(&self, ready: &Prepared, w: &mut Work, t: usize) {
+        let (simd, c) = (self.simd, self.channels);
+        let width = c / self.heads;
+        let wide = t.next_multiple_of(simd.lanes());
+        let scale = 1.0 / (width as f32).sqrt();
+        w.mixed.reshape(t * c);
+        w.heads.resize_with(self.heads, Head::default);
+        for (h, head) in w.heads.iter_mut().enumerate() {
+            for m in [&mut head.q, &mut head.k, &mut head.v, &mut head.o] {
+                m.reshape(t * width);
+            }
+            head.p.reshape(t * wide);
+            for (r, row) in w.qkv.chunks_exact(3 * c).enumerate() {
+                let to = r * width..(r + 1) * width;
+                let half = r * width / 2..(r + 1) * width / 2;
+                let table = (&ready.cos[half.clone()], &ready.sin[half]);
+                let part = |i: usize| &row[i * c + h * width..][..width];
+                rotate(part(0), &mut head.q[to.clone()], table, 1.0, scale);
+                rotate(part(1), &mut head.k[to.clone()], table, 1.0, 1.0);
+                head.v[to].copy_from_slice(part(2));
+            }
+            w.packed.fill(&head.k, (width, t), simd.lanes(), |i, r| r * width + i);
+            mul(simd, rows(&head.q, width), w.packed.right(), &[], &mut head.p, (t, width, wide));
+            softmax(simd, &mut head.p, wide, t);
+            mul(simd, rows(&head.p, wide), plain(&head.v, width), &[], &mut head.o, (t, t, width));
+            for (row, o) in w.mixed.chunks_exact_mut(c).zip(head.o.chunks_exact(width)) {
+                row[h * width..][..width].copy_from_slice(o);
+            }
+        }
+    }
+
+    /// `w.d`(`mixed` の勾配)から `w.d_qkv` を求める。
+    fn attention_back(&self, ready: &Prepared, w: &mut Work, t: usize) {
+        let (simd, c) = (self.simd, self.channels);
+        let width = c / self.heads;
+        let wide = t.next_multiple_of(simd.lanes());
+        let scale = 1.0 / (width as f32).sqrt();
+        w.d_qkv.reshape(t * 3 * c);
+        for m in [&mut w.d_o, &mut w.d_q, &mut w.d_k, &mut w.d_v] {
+            m.reshape(t * width);
+        }
+        w.d_p.reshape(t * wide);
+        for (h, head) in w.heads.iter().enumerate() {
+            for (row, d) in w.d.chunks_exact(c).zip(w.d_o.chunks_exact_mut(width)) {
+                d.copy_from_slice(&row[h * width..][..width]);
+            }
+            // Σ dp ⊙ p は、o = p v なので、行ごとの d_o と o の内積に等しい。
+            let dot = |(d, o): (&[f32], &[f32])| d.iter().zip(o).map(|(d, o)| d * o).sum::<f32>();
+            let dots: Vec<f32> = w.d_o.chunks_exact(width).zip(head.o.chunks_exact(width)).map(dot).collect();
+            mul(simd, columns(&head.p, wide), plain(&w.d_o, width), &[], &mut w.d_v, (t, t, width));
+            w.packed.fill(&head.v, (width, t), simd.lanes(), |i, r| r * width + i);
+            mul(simd, rows(&w.d_o, width), w.packed.right(), &[], &mut w.d_p, (t, width, wide));
+            softmax_back(simd, &mut w.d_p, &head.p, wide, &dots);
+            mul(simd, rows(&w.d_p, wide), plain(&head.k, width), &[], &mut w.d_q, (t, t, width));
+            // q には、順伝播で scale を掛けてある。
+            mul(simd, columns(&w.d_p, wide), plain(&head.q, width), &[], &mut w.d_k, (t, t, width));
+            for (r, row) in w.d_qkv.chunks_exact_mut(3 * c).enumerate() {
+                let from = r * width..(r + 1) * width;
+                let half = r * width / 2..(r + 1) * width / 2;
+                let table = (&ready.cos[half.clone()], &ready.sin[half]);
+                let at = |i: usize| i * c + h * width..i * c + (h + 1) * width;
+                rotate(&w.d_q[from.clone()], &mut row[at(0)], table, -1.0, scale);
+                rotate(&w.d_k[from.clone()], &mut row[at(1)], table, -1.0, 1.0);
+                row[at(2)].copy_from_slice(&w.d_v[from]);
+            }
+        }
     }
 
     /// 発話の束(`(入力, 出力側の勾配)` の組)を並列に計算し、差分の勾配を足し合わせる。
     pub fn step(&self, batch: &[(Vec<f32>, Vec<f32>)]) -> (Vec<Vec<f32>>, Grads) {
-        let results: Vec<_> = batch.par_iter().map(|(x, dy)| self.forward_backward(x, dy)).collect();
+        let ready = self.prepare(batch.iter().map(|(x, _)| x.len() / self.channels).max().unwrap_or(0));
+        let results: Vec<_> = batch.par_iter().map(|(x, dy)| self.pass(&ready, x, dy)).collect();
         let mut inputs = Vec::with_capacity(results.len());
         let mut total = Grads::default();
         for (_, d_x, grads) in results {
@@ -427,6 +507,8 @@ impl Block {
             depthwise_d: get("depthwise.d", c)?,
             expand,
             project,
+            simd: Simd::best(),
+            spare: Mutex::default(),
         })
     }
 
