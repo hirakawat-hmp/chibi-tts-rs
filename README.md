@@ -36,13 +36,13 @@
 
 | | 読みのモデル | 速度(リアルタイム比) |
 |---|---|---:|
-| 本家 [chibi-runtime](https://github.com/simulacra-inc/chibi-runtime) 0.4.0(Node.js) | chibi-yomi | 19倍 |
-| **chibi-tts-rs**(Node.js) | chibi-yomi | 22倍 |
-| **chibi-tts-rs**(Node.js) | LexiBit-Yomi | 27倍 |
-| **chibi-tts-rs**(ネイティブ) | chibi-yomi | 56倍 |
-| **chibi-tts-rs**(ネイティブ) | LexiBit-Yomi | **63倍** |
+| 本家 [chibi-runtime](https://github.com/simulacra-inc/chibi-runtime) 0.4.0(Node.js) | chibi-yomi | 27倍 |
+| **chibi-tts-rs**(Node.js) | chibi-yomi | 31倍 |
+| **chibi-tts-rs**(Node.js) | LexiBit-Yomi | 37倍 |
+| **chibi-tts-rs**(ネイティブ) | chibi-yomi | 127倍 |
+| **chibi-tts-rs**(ネイティブ) | LexiBit-Yomi | **143倍** |
 
-測定にはクラウドのIntel Xeon 2.10GHzを使いました(2026-12-24)。本家が公開しているのはWebAssembly版だけなので、ネイティブ版どうしの比較ではありません。Macやブラウザでの速度、メモリの使用量、測定方法、音声への影響は [計測と検証](docs/benchmark.md) に載せています。
+測定にはクラウドのIntel Xeon 2.30GHzを使いました(2026-12-25)。本家が公開しているのはWebAssembly版だけなので、ネイティブ版どうしの比較ではありません。Macやブラウザでの速度、メモリの使用量、測定方法、音声への影響は [計測と検証](docs/benchmark.md) に載せています。
 
 ## しくみ
 
@@ -144,7 +144,7 @@ Intel Mac向けのSIMDにはまだ対応しておらず、ほかの環境より�
 <details>
 <summary>CPUに合わせたビルド</summary>
 
-x86-64のLinuxとWindowsでは、`.cargo/config.toml` の設定により、AVX2とFMAに対応したCPU(IntelはHaswell以降、AMDはExcavator以降)向けにビルドします。CPUがAVX-512に対応していれば、実行時に検出して使います。AVX2とFMAに対応していないCPUで動かすには `RUSTFLAGS="-C target-cpu=x86-64"` を付けてビルドしてください。速度は落ちますが動きます。
+x86-64のLinuxとWindowsでは、`.cargo/config.toml` の設定により、AVX2とFMAに対応したCPU(IntelはHaswell以降、AMDはExcavator以降)向けにビルドします。CPUがAVX-512やAVX-VNNIに対応していれば、実行時に検出して使います。AVX2とFMAに対応していないCPUで動かすには `RUSTFLAGS="-C target-cpu=x86-64"` を付けてビルドしてください。速度は落ちますが動きます。
 
 この設定はこのリポジトリの中でビルドするときだけ有効です。ライブラリとして使うときは、自分のプロジェクトにも同じ設定を置いてください。
 

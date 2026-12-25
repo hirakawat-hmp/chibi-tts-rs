@@ -4,7 +4,7 @@
 
 | `crates/chibi-tts-rs/` | 本家 | 変更 |
 |---|---|---|
-| `src/simd/` | (なし) | 新規。WASMのSIMD命令と同じ名前の関数を、arm64のNEON、x86-64のAVX2、命令セットに頼らないRustで用意。x86-64では、行列積の2か所でAVX-512も使う |
+| `src/simd/` | (なし) | 新規。WASMのSIMD命令と同じ名前の関数を、arm64のNEON、x86-64のAVX2、命令セットに頼らないRustで用意。x86-64では、AVX-512とAVX-VNNIも使う。`lanes.rs` は、同じ計算をCPUのベクトルの幅に合わせて書くためのもの |
 | `src/matrix.rs` | `core/src/{integer,linear}.rs` | 3ビットと4ビットの重みを8ビットへ詰め直して掛ける方式に変更。32ビット小数の計算は比較用に残した |
 | `src/nn.rs`、`src/math.rs` | `core/src/{ops,fastmath}.rs`、`tts/src/{ops,fastmath}.rs`、`yomi/src/ops.rs` | attentionを16列ずつの計算に変更し、2つのモデルで共用 |
 | `src/weights.rs`、`src/gguf.rs` | `core/src/{weights,gguf}.rs` | 読み込み後にファイルの中身を手放せるように変更。下の3つの型を追加 |
