@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/*", "web"]
+# A prototype with a workspace and a lock file of its own.
+exclude = ["training-proto"]
 resolver = "3"
 
 [workspace.package]
