@@ -4,6 +4,13 @@ use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_PI, LOG2_E};
 
 use crate::simd::*;
 
+/// A whole number between -2^22 and 2^22 as an integer, in the low 23 bits. `as i32` keeps the loops over this from
+/// becoming SIMD on x86-64, because it treats values out of range apart.
+#[inline(always)]
+fn low_bits(n: f32) -> u32 {
+    (n + 12_582_912.0).to_bits()
+}
+
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
     let x = x.clamp(-87.0, 88.0);
@@ -12,34 +19,34 @@ pub fn exp(x: f32) -> f32 {
     let p = 1.0
         + r * (1.0
             + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_42 + r * (0.008_333_45 + r * 0.001_391_7)))));
-    p * f32::from_bits(((n as i32 + 127) as u32) << 23)
+    p * f32::from_bits((low_bits(n).wrapping_add(127)) << 23)
 }
 
 /// exp(x) for x <= 0.
 #[inline(always)]
-pub fn exp_negative4(x: v128) -> v128 {
-    let x = f32x4_max(x, f32x4_splat(-87.0));
-    let n = f32x4_nearest(f32x4_mul(x, f32x4_splat(LOG2_E)));
-    let r = madd(n, f32x4_splat(-std::f32::consts::LN_2), x);
-    let mut p = f32x4_splat(0.008_333_45);
+pub fn exp_negative<L: Lanes>(x: L) -> L {
+    let x = x.max(L::splat(-87.0));
+    let n = x.mul(L::splat(LOG2_E)).nearest();
+    let r = n.madd(L::splat(-std::f32::consts::LN_2), x);
+    let mut p = L::splat(0.008_333_45);
     for c in [0.041_666_42, 0.166_666_67, 0.5, 1.0, 1.0] {
-        p = madd(p, r, f32x4_splat(c));
+        p = p.madd(r, L::splat(c));
     }
-    f32x4_mul(p, i32x4_shl(i32x4_add(i32x4_trunc_sat_f32x4(n), i32x4_splat(127)), 23))
+    p.mul(n.power())
 }
 
 /// The erf form, as PyTorch's F.gelu: max(x, 0) - |x|/2 · erfc(|x|/√2), with erfc by Abramowitz and Stegun 7.1.26.
 #[inline(always)]
-pub fn gelu4(x: v128) -> v128 {
-    let a = f32x4_abs(x);
-    let one = f32x4_splat(1.0);
-    let t = f32x4_div(one, madd(f32x4_splat(0.327_591_1 * FRAC_1_SQRT_2), a, one));
-    let mut p = f32x4_splat(1.061_405_4);
+pub fn gelu<L: Lanes>(x: L) -> L {
+    let a = x.abs();
+    let one = L::splat(1.0);
+    let t = one.div(L::splat(0.327_591_1 * FRAC_1_SQRT_2).madd(a, one));
+    let mut p = L::splat(1.061_405_4);
     for c in [-1.453_152_1, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
-        p = madd(p, t, f32x4_splat(c));
+        p = p.madd(t, L::splat(c));
     }
-    let e = f32x4_mul(f32x4_mul(t, p), exp_negative4(f32x4_mul(f32x4_mul(a, a), f32x4_splat(-0.5))));
-    madd(f32x4_mul(a, f32x4_splat(-0.5)), e, f32x4_max(x, f32x4_splat(0.0)))
+    let e = t.mul(p).mul(exp_negative(a.mul(a).mul(L::splat(-0.5))));
+    a.mul(L::splat(-0.5)).madd(e, x.max(L::splat(0.0)))
 }
 
 /// (sin x, cos x), within a few ulp for |x| below about 10^4: x reduced by multiples of pi/2 in three parts (Cody and
@@ -51,7 +58,7 @@ pub fn sin_cos(x: f32) -> (f32, f32) {
     let r2 = r * r;
     let s = r + r * r2 * (-1.666_665_5e-1 + r2 * (8.332_161e-3 + r2 * -1.951_529_6e-4));
     let c = 1.0 - 0.5 * r2 + r2 * r2 * (4.166_664_6e-2 + r2 * (-1.388_731_6e-3 + r2 * 2.443_315_7e-5));
-    let quadrant = q as i32;
+    let quadrant = low_bits(q);
     let (sin, cos) = if quadrant & 1 != 0 { (c, s) } else { (s, c) };
     let sin = if quadrant & 2 != 0 { -sin } else { sin };
     let cos = if (quadrant + 1) & 2 != 0 { -cos } else { cos };
@@ -104,8 +111,8 @@ mod tests {
         assert!(worst(positive, |x| (ln(x) as f64 - (x as f64).ln()).abs()) < 1e-6);
         let four = |f: fn(v128) -> v128, x: f32| lanes(f(f32x4_splat(x)))[2] as f64;
         let below = (0..200_000).map(|i| i as f32 * -4e-4);
-        assert!(worst(below, |x| (four(exp_negative4, x) / (x as f64).exp() - 1.0).abs()) < 1e-5);
-        assert!(worst(near(4e-5), |x| (four(gelu4, x) - gelu64(x as f64)).abs()) < 2e-6);
+        assert!(worst(below, |x| (four(exp_negative, x) / (x as f64).exp() - 1.0).abs()) < 1e-5);
+        assert!(worst(near(4e-5), |x| (four(gelu, x) - gelu64(x as f64)).abs()) < 2e-6);
     }
 
     fn gelu64(x: f64) -> f64 {

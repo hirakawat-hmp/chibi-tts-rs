@@ -8,15 +8,15 @@
 
 ### 本家との比較
 
-同じ重みで、同じ14本の文章(約128秒の音声)を、同じクラウドのCPU(Intel Xeon 2.10GHz、AVX-512 VNNIあり)の1スレッドで合成しました(2026-12-24)。
+同じ重みで、同じ14本の文章(約128秒の音声)を、同じクラウドのCPU(Intel Xeon 2.30GHz、AVX-512 VNNIあり)の1スレッドで合成しました(2026-12-25)。
 
 | | 読み | 文章から音声まで |
 |---|---|---:|
-| 本家 chibi-runtime 0.4.0(Node.js 22) | chibi-yomi | 19倍速 |
-| chibi-tts-rs(Node.js 22) | chibi-yomi | 22倍速 |
-| 同上 | LexiBit-Yomi Fast | 27倍速 |
-| chibi-tts-rs(ネイティブ) | chibi-yomi | 56倍速 |
-| 同上 | LexiBit-Yomi Fast | 63倍速 |
+| 本家 chibi-runtime 0.4.0(Node.js 22) | chibi-yomi | 27倍速 |
+| chibi-tts-rs(Node.js 22) | chibi-yomi | 31倍速 |
+| 同上 | LexiBit-Yomi Fast | 37倍速 |
+| chibi-tts-rs(ネイティブ) | chibi-yomi | 127倍速 |
+| 同上 | LexiBit-Yomi Fast | 143倍速 |
 
 本家が公開しているのはWebAssembly版だけなので、ネイティブ版どうしは比べていません。Node.jsは1回目を除く5回、ネイティブは5回の中央値です。
 
@@ -25,6 +25,21 @@ cd web && scripts/build.sh && npm install --no-save chibi-runtime@0.4.0 && node 
 ```
 
 リリースのたびに、同じ比較をGitHub Actionsでも測り、リリースノートに載せます。測定に使うマシンは毎回同じとは限らないので、リリースどうしの値は比べられません。
+
+### v0.1.0との比較
+
+同じ14本の文章を1スレッドで合成する時間を、同じマシンでv0.1.0と交互に測りました(2026-12-25、7回の中央値)。文章の読み取りは含みません。
+
+| 使う命令 | v0.1.0 | 現在 | 速さ |
+|---|---:|---:|---:|
+| AVX-512 VNNI | 1300 ms | 805 ms | 1.6倍 |
+| AVX-VNNI(AVX-512なし) | 1593 ms | 991 ms | 1.6倍 |
+| AVX2だけ | 1600 ms | 1317 ms | 1.2倍 |
+| arm64のNEON | 845 ms | 811 ms | 1.04倍 |
+
+x86-64の3行は上のIntel Xeonで、使う命令を絞って測りました。arm64の行は、Apple Silicon搭載のMacで動かしたLinuxの仮想マシンで測りました。どの行でも、音声はv0.1.0と1ビットも違いません。
+
+この節より下の速度とメモリの値は、v0.1.0より前に測ったものです。
 
 ### Mac(M1 Pro)
 
@@ -63,7 +78,7 @@ AVX-512を使わないと、chibi-yomiは1スレッドで71倍速です。AVX2�
 
 上のLinuxのChromium(relaxed SIMD)では、同じ16文がchibi-yomiで44倍速、LexiBit-Yomi Fastで53倍速でした。wasmのメモリは、chibi-yomiが24 MB、LexiBit-Yomiが43 MB(合成16 MB、読み27 MB)です。
 
-M1 ProのNode.jsでは、chibi-yomi(relaxed SIMD)で85倍速でした。本家0.4.0は同じ条件で64倍速です。wasmは0.54 MB、メモリは16文を合成したあとで23 MB(本家は約20 MB)です。
+M1 ProのNode.jsでは、chibi-yomi(relaxed SIMD)で85倍速でした。本家0.4.0は同じ条件で64倍速です。wasmは0.61 MB、メモリは16文を合成したあとで23 MB(本家は約20 MB)です。
 
 ## 音声への影響
 

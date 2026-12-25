@@ -40,7 +40,10 @@ mod imp;
 #[path = "portable.rs"]
 mod imp;
 
+mod lanes;
+
 pub use imp::*;
+pub use lanes::*;
 
 #[inline(always)]
 pub fn lanes(a: v128) -> [f32; 4] {

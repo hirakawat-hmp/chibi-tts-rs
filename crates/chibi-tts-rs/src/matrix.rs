@@ -4,13 +4,8 @@
 //! The quantized matrices of a file are repacked when a model loads: 8-bit weights with one scale an output, sixteen
 //! outputs a panel, and each row of inputs rounded to 8 bits with one scale and offset. A product is then integers alone
 //! until its last step, which is where most of this engine's speed comes from. Small float32 matrices stay float32.
-// The other targets have theirs below.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", not(portable)))]
-pub use crate::simd::four_rows;
 use crate::simd::*;
 use crate::weights::{Kind, Weights, eighths, half};
-
-const PANEL: usize = 16;
 
 /// The largest rounded input. sdot takes signed bytes; relaxed SIMD promises the same answer everywhere only for the
 /// 7 bits 0..127.
@@ -98,6 +93,8 @@ struct Packed {
     scale: Vec<f32>,
     /// Each output's sum of weights, which the inputs' offset multiplies.
     sum: Vec<f32>,
+    /// The same of the bytes alone, 128 times: what a product with bytes 128 higher has too much.
+    excess: Vec<i32>,
     inputs: usize,
     outputs: usize,
 }
@@ -114,6 +111,7 @@ impl Packed {
             w: Bytes::Panels(Vec::new()),
             scale: vec![0.0; padded],
             sum: vec![0.0; padded],
+            excess: vec![0; padded],
             inputs,
             outputs,
         };
@@ -132,24 +130,27 @@ impl Packed {
                 }
             }
             p.scale[o] = scale;
-            p.sum[o] = bytes.iter().map(|&q| i32::from(q)).sum::<i32>() as f32 * scale;
+            let sum: i32 = bytes.iter().map(|&q| i32::from(q)).sum();
+            p.sum[o] = sum as f32 * scale;
+            p.excess[o] = 128 * sum;
         }
         p.w = if compact { Bytes::Blocks(w) } else { Bytes::Panels(panels) };
         p
     }
 
     /// Panel `p` as `Bytes::Panels` has it, from the file's blocks.
-    fn unpack(&self, w: &Weights, p: usize, out: &mut [i8]) {
+    #[inline(always)]
+    fn unpack<L: Lanes>(&self, w: &Weights, p: usize, out: &mut [i8]) {
         match w.kind {
-            Kind::Q3Wide => self.unpack_with::<28, 4>(w.raw(), p, out, three_bits),
-            Kind::Q4Wide => self.unpack_with::<36, 4>(w.raw(), p, out, four_bits),
-            _ => self.unpack_with::<20, 2>(w.raw(), p, out, four_bits),
+            Kind::Q3Wide => self.unpack_with::<L, 28, 4>(w.raw(), p, out, three_bits),
+            Kind::Q4Wide => self.unpack_with::<L, 36, 4>(w.raw(), p, out, four_bits),
+            _ => self.unpack_with::<L, 20, 2>(w.raw(), p, out, four_bits),
         }
     }
 
     /// The same from blocks of `BYTES`, whose values `runs` gives 16 at a time.
     #[inline(always)]
-    fn unpack_with<const BYTES: usize, const RUNS: usize>(
+    fn unpack_with<L: Lanes, const BYTES: usize, const RUNS: usize>(
         &self,
         blocks: &[u8],
         p: usize,
@@ -158,23 +159,33 @@ impl Packed {
     ) {
         let count = self.inputs / (16 * RUNS);
         let per_row = count * BYTES;
+        assert!(out.len() == PANEL * count * 16 * RUNS);
         for o in (0..PANEL).step_by(4) {
             let rows: [&[u8]; 4] =
                 std::array::from_fn(|k| blocks.get((p * PANEL + o + k) * per_row..).unwrap_or(&[]));
+            // The table of a row's last block, which all the blocks share in a matrix of -a, 0 and a.
+            let mut tables = [([0u8; 4], i32x4_splat(0)); 4];
             for b in 0..count {
                 let mut values = [[i32x4_splat(0); 4]; RUNS];
                 for k in 0..4 {
                     // Outputs past the last stay 0.
                     let Some(block) = rows[k].get(BYTES * b..BYTES * (b + 1)) else { continue };
-                    let table = bytes_of(block, self.scale[p * PANEL + o + k]);
-                    for (values, run) in values.iter_mut().zip(runs(block.try_into().unwrap())) {
-                        values[k] = i8x16_swizzle(table, run);
+                    let block: &[u8; BYTES] = block.try_into().unwrap();
+                    let head = [block[0], block[1], block[2], block[3]];
+                    if b == 0 || tables[k].0 != head {
+                        tables[k] = (head, bytes_of::<L>(head, self.scale[p * PANEL + o + k]));
+                    }
+                    for (values, run) in values.iter_mut().zip(runs(block)) {
+                        values[k] = i8x16_swizzle(tables[k].1, run);
                     }
                 }
                 for (run, four) in values.into_iter().enumerate() {
                     for (g, v) in turned(four).into_iter().enumerate() {
-                        let to = &mut out[((b * RUNS + run) * 4 + g) * 4 * PANEL + 4 * o..][..16];
-                        unsafe { v128_store(to.as_mut_ptr().cast(), v) };
+                        // SAFETY: the length is checked above.
+                        unsafe {
+                            let to = out.as_mut_ptr().add(((b * RUNS + run) * 4 + g) * 4 * PANEL + 4 * o);
+                            v128_store(to.cast(), v);
+                        }
                     }
                 }
             }
@@ -182,53 +193,111 @@ impl Packed {
     }
 
     fn apply(&self, x: &[f32], bias: &[f32], rows: usize) -> Vec<f32> {
-        let (inputs, outputs) = (self.inputs, self.outputs);
-        let mut rounded = vec![0u8; rows.next_multiple_of(4) * inputs];
+        widest(Product { w: self, x, bias, rows })
+    }
+}
+
+struct Product<'a> {
+    w: &'a Packed,
+    x: &'a [f32],
+    bias: &'a [f32],
+    rows: usize,
+}
+
+impl Work for Product<'_> {
+    type Out = Vec<f32>;
+    #[inline(always)]
+    fn with<L: Lanes>(self) -> Vec<f32> {
+        let Product { w: p, x, bias, rows } = self;
+        let (inputs, outputs) = (p.inputs, p.outputs);
+        let (most_rows, most_panels) = L::block();
+        // With rows enough after the last for a block that starts at it.
+        let mut rounded = vec![0u8; (rows + most_rows - 1) * inputs];
         let ranges: Vec<(f32, f32)> = x
             .chunks_exact(inputs)
             .zip(rounded.chunks_exact_mut(inputs))
-            .map(|(x, out)| round(x, out))
+            .map(|(x, out)| round::<L>(x, out))
             .collect();
+        if L::unsigned() {
+            rounded.iter_mut().for_each(|b| *b ^= 128);
+        }
         let mut y = vec![0f32; rows * outputs];
-        // Panels outside, so that a panel stays in the first-level cache over all the rows.
-        let mut unpacked = vec![0i8; if matches!(self.w, Bytes::Blocks(_)) { PANEL * inputs } else { 0 }];
-        for p in 0..outputs.div_ceil(PANEL) {
-            let w = match &self.w {
-                Bytes::Panels(w) => &w[p * PANEL * inputs..][..PANEL * inputs],
+        // Panels outside, so that they stay in the first-level cache over all the rows.
+        let mut unpacked =
+            vec![0i8; if matches!(p.w, Bytes::Blocks(_)) { most_panels * PANEL * inputs } else { 0 }];
+        let count = outputs.div_ceil(PANEL);
+        let mut shifts = bias.to_vec();
+        shifts.resize(count * PANEL, 0.0);
+        let mut products = [[0; PANEL]; 16];
+        let mut first = 0;
+        while first < count {
+            let panels = if count - first < most_panels { 1 } else { most_panels };
+            let w = match &p.w {
+                Bytes::Panels(w) => &w[first * PANEL * inputs..][..panels * PANEL * inputs],
                 Bytes::Blocks(w) => {
-                    self.unpack(w, p, &mut unpacked);
-                    &unpacked
+                    for (k, out) in unpacked.chunks_exact_mut(PANEL * inputs).enumerate().take(panels) {
+                        p.unpack::<L>(w, first + k, out);
+                    }
+                    &unpacked[..panels * PANEL * inputs]
                 }
             };
-            let at = p * PANEL;
-            let width = (outputs - at).min(PANEL);
-            let mut shift = [0f32; PANEL];
-            shift[..width].copy_from_slice(&bias[at..at + width]);
-            let part = |of: &[f32], v: usize| load(of[4 * v..4 * v + 4].try_into().unwrap());
-            let scales: [v128; 4] = std::array::from_fn(|v| part(&self.scale[at..], v));
-            let sums: [v128; 4] = std::array::from_fn(|v| part(&self.sum[at..], v));
-            let shifts: [v128; 4] = std::array::from_fn(|v| part(&shift, v));
-            for r in (0..rows).step_by(4) {
-                let products = kernel(w, &rounded[r * inputs..(r + 4) * inputs], inputs);
-                for (l, products) in products.iter().enumerate().take(rows - r) {
-                    let (scale, low) = ranges[r + l];
-                    let mut line = [0f32; PANEL];
-                    for v in 0..4 {
-                        let s = f32x4_mul(f32x4_convert_i32x4(products[v]), f32x4_splat(scale));
-                        let s = f32x4_mul(s, scales[v]);
-                        let s = f32x4_add(s, f32x4_mul(f32x4_splat(low), sums[v]));
-                        line[4 * v..4 * v + 4].copy_from_slice(&lanes(f32x4_add(s, shifts[v])));
-                    }
-                    let to = (r + l) * outputs + at;
-                    if width == PANEL {
-                        y[to..to + PANEL].copy_from_slice(&line);
-                    } else {
-                        y[to..to + width].copy_from_slice(&line[..width]);
+            let excess = &p.excess[first * PANEL..][..panels * PANEL];
+            let mut r = 0;
+            while r < rows {
+                let size = if rows - r <= 4 { 4 } else { most_rows };
+                L::products(
+                    w,
+                    &rounded[r * inputs..][..size * inputs],
+                    inputs,
+                    (size, panels),
+                    excess,
+                    &mut products,
+                );
+                for (l, products) in products.chunks_exact(panels).enumerate().take(size.min(rows - r)) {
+                    let line = &mut y[(r + l) * outputs..][..outputs];
+                    for (k, products) in products.iter().enumerate() {
+                        let at = (first + k) * PANEL;
+                        p.finish::<L>(products, ranges[r + l], at, &shifts, &mut line[at..]);
                     }
                 }
+                r += size;
             }
+            first += panels;
         }
         y
+    }
+}
+
+impl Packed {
+    /// The outputs from `at` of one row, of their integer products and the row's scale and offset.
+    #[inline(always)]
+    fn finish<L: Lanes>(
+        &self,
+        products: &[i32; PANEL],
+        (scale, low): (f32, f32),
+        at: usize,
+        shifts: &[f32],
+        y: &mut [f32],
+    ) {
+        let [scales, sums, shifts] = [&self.scale, &self.sum, shifts].map(|of| of[at..at + PANEL].as_ptr());
+        let of = |v: usize| {
+            // SAFETY: each of the arrays has PANEL values.
+            unsafe {
+                let s =
+                    L::read_ints(products.as_ptr().add(v)).mul(L::splat(scale)).mul(L::read(scales.add(v)));
+                s.add(L::splat(low).mul(L::read(sums.add(v)))).add(L::read(shifts.add(v)))
+            }
+        };
+        let mut part = [0f32; PANEL];
+        let whole = y.len() >= PANEL;
+        let to = if whole { y.as_mut_ptr() } else { part.as_mut_ptr() };
+        for v in (0..PANEL).step_by(L::N) {
+            unsafe { of(v).write(to.add(v)) };
+        }
+        if !whole {
+            let width = y.len();
+            y.copy_from_slice(&part[..width]);
+        }
     }
 }
 
@@ -250,167 +319,85 @@ fn three_bits(block: &[u8; 28]) -> [v128; 4] {
     std::array::from_fn(|k| unsafe { v128_load(bytes.as_ptr().add(16 * k).cast()) })
 }
 
-/// The 16 values a block's bits stand for, as `Packed::new` rounds them for an output of this scale.
+/// The 16 values that the bits of a block with this head stand for, as `Packed::new` rounds them for an output of this scale.
 #[inline(always)]
-fn bytes_of(block: &[u8], scale: f32) -> v128 {
-    let (step, low) = (half([block[0], block[1]]), half([block[2], block[3]]));
-    let q: [v128; 4] = std::array::from_fn(|k| {
-        let n = load(&std::array::from_fn(|i| (4 * k + i) as f32));
-        let v = f32x4_add(f32x4_mul(n, f32x4_splat(step)), f32x4_splat(low));
-        i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_div(v, f32x4_splat(scale))))
-    });
-    i8x16_narrow_i16x8(i16x8_narrow_i32x4(q[0], q[1]), i16x8_narrow_i32x4(q[2], q[3]))
+fn bytes_of<L: Lanes>(head: [u8; 4], scale: f32) -> v128 {
+    const COUNT: [f32; 16] = [0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15.];
+    let (step, low) = (half([head[0], head[1]]), half([head[2], head[3]]));
+    L::bytes(|k| {
+        let n = unsafe { L::read(COUNT[k..k + L::N].as_ptr()) };
+        n.mul(L::splat(step)).add(L::splat(low)).div(L::splat(scale)).nearest()
+    })
 }
 
-/// x as FIRST + (x - least) / scale in bytes -> (scale, the value of byte 0).
-fn round(x: &[f32], out: &mut [u8]) -> (f32, f32) {
-    let four = |of: &[f32]| load(of.try_into().unwrap());
-    let (mut low, mut high) = (four(&x[..4]), four(&x[..4]));
-    for v in x.chunks_exact(4) {
-        low = f32x4_min(low, four(v));
-        high = f32x4_max(high, four(v));
+/// x as FIRST + (x - least) / scale in bytes -> (scale, the value of byte 0). The length is a multiple of 16.
+#[inline(always)]
+fn round<L: Lanes>(x: &[f32], out: &mut [u8]) -> (f32, f32) {
+    assert!(x.len() == out.len() && x.len().is_multiple_of(PANEL));
+    let at = |k: usize| unsafe { L::read(x.as_ptr().add(k)) };
+    // Two at a time, because each least and most waits for itself.
+    let (mut low, mut high) = ([at(0); 2], [at(0); 2]);
+    for k in (0..x.len()).step_by(L::N) {
+        let turn = k / L::N % 2;
+        low[turn] = low[turn].min(at(k));
+        high[turn] = high[turn].max(at(k));
     }
-    let least = lanes(low).into_iter().fold(f32::INFINITY, f32::min);
-    let most = lanes(high).into_iter().fold(f32::NEG_INFINITY, f32::max);
+    let (low, high) = (low[0].min(low[1]), high[0].max(high[1]));
+    let (mut lows, mut highs) = ([f32::INFINITY; PANEL], [f32::NEG_INFINITY; PANEL]);
+    unsafe {
+        low.write(lows.as_mut_ptr());
+        high.write(highs.as_mut_ptr());
+    }
+    let least = lows.into_iter().fold(f32::INFINITY, f32::min);
+    let most = highs.into_iter().fold(f32::NEG_INFINITY, f32::max);
     let scale = if most > least { (most - least) / STEPS } else { 1.0 };
-    let (inverse, shift, first) = (f32x4_splat(1.0 / scale), f32x4_splat(least), f32x4_splat(FIRST));
-    for (x, out) in x.chunks_exact(16).zip(out.chunks_exact_mut(16)) {
-        let q: [v128; 4] = std::array::from_fn(|k| {
-            let steps = f32x4_nearest(f32x4_mul(f32x4_sub(four(&x[4 * k..4 * k + 4]), shift), inverse));
-            i32x4_trunc_sat_f32x4(f32x4_add(steps, first))
-        });
-        let bytes = i8x16_narrow_i16x8(i16x8_narrow_i32x4(q[0], q[1]), i16x8_narrow_i32x4(q[2], q[3]));
+    let (inverse, shift, first) = (L::splat(1.0 / scale), L::splat(least), L::splat(FIRST));
+    for (from, out) in out.chunks_exact_mut(16).enumerate() {
+        let bytes = L::bytes(|k| at(16 * from + k).sub(shift).mul(inverse).nearest().add(first));
         unsafe { v128_store(out.as_mut_ptr().cast(), bytes) };
     }
     (scale, least - FIRST * scale)
 }
 
-/// The integer products of four rows and a panel's sixteen outputs.
-#[cfg(all(
-    any(not(target_arch = "wasm32"), target_feature = "relaxed-simd"),
-    not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", not(portable)))
-))]
-#[inline(always)]
-fn kernel(w: &[i8], x: &[u8], inputs: usize) -> [[v128; 4]; 4] {
-    assert!(w.len() == PANEL * inputs && x.len() == 4 * inputs);
-    let mut acc = [[i32x4_splat(0); 4]; 4];
-    for g in 0..inputs / 4 {
-        unsafe {
-            let ws: [v128; 4] = std::array::from_fn(|v| v128_load(w.as_ptr().add(64 * g + 16 * v).cast()));
-            for (l, acc) in acc.iter_mut().enumerate() {
-                let xs = v128_load32_splat(x.as_ptr().add(l * inputs + 4 * g).cast());
-                for v in 0..4 {
-                    acc[v] = i32x4_dot_add(ws[v], xs, acc[v]);
-                }
-            }
-        }
-    }
-    acc
-}
-
-/// The same without relaxed SIMD: 16-bit products, added in pairs.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "relaxed-simd")))]
-#[inline(always)]
-fn kernel(w: &[i8], x: &[u8], inputs: usize) -> [[v128; 4]; 4] {
-    use core::arch::wasm32::{i16x8_extmul_high_i8x16, i16x8_extmul_low_i8x16, i32x4_extadd_pairwise_i16x8};
-    assert!(w.len() == PANEL * inputs && x.len() == 4 * inputs);
-    let mut out = [[i32x4_splat(0); 4]; 4];
-    for half in 0..2 {
-        let mut acc = [[[i32x4_splat(0); 2]; 2]; 4];
-        for g in 0..inputs / 4 {
-            unsafe {
-                let ws: [v128; 2] =
-                    std::array::from_fn(|v| v128_load(w.as_ptr().add(64 * g + 32 * half + 16 * v).cast()));
-                for (l, acc) in acc.iter_mut().enumerate() {
-                    let xs = v128_load32_splat(x.as_ptr().add(l * inputs + 4 * g).cast());
-                    for v in 0..2 {
-                        let (low, high) =
-                            (i16x8_extmul_low_i8x16(ws[v], xs), i16x8_extmul_high_i8x16(ws[v], xs));
-                        acc[v][0] = i32x4_add(acc[v][0], i32x4_extadd_pairwise_i16x8(low));
-                        acc[v][1] = i32x4_add(acc[v][1], i32x4_extadd_pairwise_i16x8(high));
-                    }
-                }
-            }
-        }
-        for l in 0..4 {
-            for v in 0..2 {
-                let [a, b] = acc[l][v];
-                let (even, odd) = (i32x4_shuffle::<0, 2, 4, 6>(a, b), i32x4_shuffle::<1, 3, 5, 7>(a, b));
-                out[l][2 * half + v] = i32x4_add(even, odd);
-            }
-        }
-    }
-    out
-}
-
 /// y[rows, outputs] += x[rows, inputs] · w[inputs, outputs] in float32.
 pub fn accumulate(x: &[f32], w: &[f32], rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
     assert!(x.len() >= rows * inputs && w.len() >= inputs * outputs && y.len() >= rows * outputs);
-    for o in (0..outputs).step_by(PANEL) {
-        let width = (outputs - o).min(PANEL);
-        for r in (0..rows).step_by(4) {
-            if width == PANEL && rows - r >= 4 {
-                unsafe {
-                    let (x, w) = (x.as_ptr().add(r * inputs), w.as_ptr().add(o));
-                    four_rows(
-                        x,
-                        inputs,
-                        w,
-                        outputs,
-                        inputs,
-                        y.as_mut_ptr().add(r * outputs + o),
-                        outputs,
-                        true,
-                    );
-                }
-                continue;
-            }
-            for r in r..rows.min(r + 4) {
-                let y = &mut y[r * outputs + o..r * outputs + o + width];
-                for (i, x) in x[r * inputs..(r + 1) * inputs].iter().enumerate() {
-                    for (y, w) in y.iter_mut().zip(&w[i * outputs + o..]) {
-                        *y += x * w;
-                    }
-                }
-            }
-        }
-    }
+    widest(Accumulate { x, w, rows, inputs, outputs, y });
 }
 
-/// y[4 rows][16] = x[4 rows][n] · w[n][16], plus what y held when `add`; the rows of x, w and y are xs, ws and ys apart.
-///
-/// # Safety
-/// The three arrays hold those rows.
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", not(portable))))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn four_rows(
-    x: *const f32,
-    xs: usize,
-    w: *const f32,
-    ws: usize,
-    n: usize,
-    y: *mut f32,
-    ys: usize,
-    add: bool,
-) {
-    unsafe {
-        let mut acc = [[f32x4_splat(0.0); 4]; 4];
-        if add {
-            acc = std::array::from_fn(|r| std::array::from_fn(|v| v128_load(y.add(r * ys + 4 * v).cast())));
-        }
-        for i in 0..n {
-            let line: [v128; 4] = std::array::from_fn(|v| v128_load(w.add(i * ws + 4 * v).cast()));
-            for (r, acc) in acc.iter_mut().enumerate() {
-                let a = f32x4_splat(*x.add(r * xs + i));
-                for v in 0..4 {
-                    acc[v] = madd(a, line[v], acc[v]);
+struct Accumulate<'a> {
+    x: &'a [f32],
+    w: &'a [f32],
+    rows: usize,
+    inputs: usize,
+    outputs: usize,
+    y: &'a mut [f32],
+}
+
+impl Work for Accumulate<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn with<L: Lanes>(self) {
+        let Accumulate { x, w, rows, inputs, outputs, y } = self;
+        for o in (0..outputs).step_by(PANEL) {
+            let width = (outputs - o).min(PANEL);
+            for r in (0..rows).step_by(4) {
+                if width == PANEL && rows - r >= 4 {
+                    let (x, w) = (x[r * inputs..].as_ptr(), w[o..].as_ptr());
+                    let y = y[r * outputs + o..].as_mut_ptr();
+                    let m = Dense { x, xs: inputs, w, ws: outputs, ps: PANEL, y, ys: outputs, n: inputs };
+                    // SAFETY: the lengths are checked above.
+                    unsafe { L::four_rows(m) };
+                    continue;
                 }
-            }
-        }
-        for (r, acc) in acc.iter().enumerate() {
-            for (v, lane) in acc.iter().enumerate() {
-                v128_store(y.add(r * ys + 4 * v).cast(), *lane);
+                for r in r..rows.min(r + 4) {
+                    let y = &mut y[r * outputs + o..r * outputs + o + width];
+                    for (i, x) in x[r * inputs..(r + 1) * inputs].iter().enumerate() {
+                        for (y, w) in y.iter_mut().zip(&w[i * outputs + o..]) {
+                            *y += x * w;
+                        }
+                    }
+                }
             }
         }
     }
@@ -440,7 +427,7 @@ mod tests {
             let Bytes::Panels(panels) = &wide.w else { unreachable!() };
             let mut out = vec![1i8; PANEL * inputs];
             for (p, panel) in panels.chunks_exact(PANEL * inputs).enumerate() {
-                compact.unpack(&w, p, &mut out);
+                compact.unpack::<v128>(&w, p, &mut out);
                 assert!(out == panel, "type {kind}, {inputs}x{outputs}, panel {p}");
             }
             let x: Vec<f32> = (0..5 * inputs).map(|i| (i as f32 * 0.7).sin()).collect();
@@ -473,7 +460,7 @@ mod tests {
             let Bytes::Panels(panels) = &p.w else { unreachable!() };
             for r in 0..rows {
                 let mut q = vec![0u8; inputs];
-                let (scale, low) = round(&x[r * inputs..(r + 1) * inputs], &mut q);
+                let (scale, low) = round::<v128>(&x[r * inputs..(r + 1) * inputs], &mut q);
                 for o in 0..outputs {
                     let at = |i: usize| (o / PANEL * inputs + i / 4 * 4) * PANEL + o % PANEL * 4 + i % 4;
                     let s: i32 = (0..inputs).map(|i| i32::from(panels[at(i)]) * i32::from(q[i] as i8)).sum();

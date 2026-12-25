@@ -1,7 +1,6 @@
 // Derived from chibi-runtime (Apache-2.0) and changed; see UPSTREAM.md.
 //! The layers both models share, over row-major [rows, width] arrays.
-use crate::math::{exp_negative4, gelu4};
-use crate::matrix::four_rows;
+use crate::math::{self, exp_negative};
 use crate::simd::*;
 
 pub struct Norm {
@@ -18,6 +17,11 @@ impl Norm {
 
     /// Four rows at a time, one in each lane while the means and variances are added. The width is a multiple of 4.
     pub fn apply(&self, x: &mut [f32]) {
+        widest(Loops(|| self.rows(x)));
+    }
+
+    #[inline(always)]
+    fn rows(&self, x: &mut [f32]) {
         let width = self.weight.len();
         assert!(width.is_multiple_of(4));
         let mut quads = x.chunks_exact_mut(4 * width);
@@ -33,6 +37,7 @@ impl Norm {
         }
     }
 
+    #[inline(always)]
     fn four(&self, rows: &mut [f32]) {
         let width = self.weight.len();
         let at = |rows: &[f32], k: usize| load(rows[k..k + 4].try_into().unwrap());
@@ -63,13 +68,20 @@ impl Norm {
     }
 }
 
-/// The erf form, as PyTorch's F.gelu. The length is a multiple of 4.
+/// The erf form, as PyTorch's F.gelu. The length is a multiple of 16.
 pub fn gelu(x: &mut [f32]) {
-    assert!(x.len().is_multiple_of(4));
-    for four in x.chunks_exact_mut(4) {
-        let four: &mut [f32; 4] = four.try_into().unwrap();
-        *four = lanes(gelu4(load(four)));
+    struct Gelu<'a>(&'a mut [f32]);
+    impl Work for Gelu<'_> {
+        type Out = ();
+        #[inline(always)]
+        fn with<L: Lanes>(self) {
+            for v in self.0.chunks_exact_mut(L::N) {
+                unsafe { math::gelu(L::read(v.as_ptr())).write(v.as_mut_ptr()) };
+            }
+        }
     }
+    assert!(x.len().is_multiple_of(16));
+    widest(Gelu(x));
 }
 
 pub fn add(x: &mut [f32], y: &[f32]) {
@@ -88,7 +100,6 @@ pub fn argmax(row: &[f32]) -> usize {
     best
 }
 
-const PANEL: usize = 16;
 const QUERIES: usize = 32;
 
 /// The keys and values of one attention head, the keys turned sixteen a panel.
@@ -122,59 +133,92 @@ impl Memory {
     }
 
     /// softmax(q · kᵀ / √width) · v, given to `put` a row at a time. `queries` is [rows rounded up to 4][width].
-    pub fn attend(&self, queries: &[f32], rows: usize, mut put: impl FnMut(usize, &[f32])) {
-        let (n, width) = (self.rows, self.width);
+    pub fn attend(&self, queries: &[f32], rows: usize, put: impl FnMut(usize, &[f32])) {
+        assert!(queries.len() >= rows.next_multiple_of(4) * self.width);
+        widest(Attention { memory: self, queries, rows, put });
+    }
+}
+
+struct Attention<'a, F> {
+    memory: &'a Memory,
+    queries: &'a [f32],
+    rows: usize,
+    put: F,
+}
+
+impl<F: FnMut(usize, &[f32])> Work for Attention<'_, F> {
+    type Out = ();
+    #[inline(always)]
+    fn with<L: Lanes>(mut self) {
+        let Memory { keys, values, rows: n, width } = self.memory;
+        let (n, width) = (*n, *width);
         let padded = n.next_multiple_of(PANEL);
-        assert!(queries.len() >= rows.next_multiple_of(4) * width);
         let scale = 1.0 / (width as f32).sqrt();
         let mut scores = vec![0f32; QUERIES * padded];
         let mut out = vec![0f32; QUERIES * width];
-        for from in (0..rows).step_by(QUERIES) {
-            let count = QUERIES.min(rows - from);
-            for (p, keys) in self.keys.chunks_exact(PANEL * width).enumerate() {
-                for r in (0..count).step_by(4) {
-                    let y = scores[r * padded + p * PANEL..].as_mut_ptr();
-                    let x = queries[(from + r) * width..(from + r + 4) * width].as_ptr();
-                    unsafe { four_rows(x, width, keys.as_ptr(), PANEL, width, y, padded, false) };
-                }
-            }
+        for from in (0..self.rows).step_by(QUERIES) {
+            let count = QUERIES.min(self.rows - from);
+            let x = self.queries[from * width..(from + count.next_multiple_of(4)) * width].as_ptr();
+            let y = scores.as_mut_ptr();
+            let m = Dense {
+                x,
+                xs: width,
+                w: keys.as_ptr(),
+                ws: PANEL,
+                ps: PANEL * width,
+                y,
+                ys: padded,
+                n: width,
+            };
+            unsafe { L::rows(m, count, padded / PANEL) };
             let mut sums = [0f32; QUERIES];
-            for (row, sum) in scores.chunks_exact_mut(padded).zip(&mut sums).take(count) {
-                row[n..].fill(f32::NEG_INFINITY);
-                *sum = exponentials(&mut row[..n.next_multiple_of(4)], scale);
-            }
-            for o in (0..width).step_by(PANEL) {
-                for r in (0..count).step_by(4) {
-                    let y = out[r * width + o..].as_mut_ptr();
-                    let x = scores[r * padded..].as_ptr();
-                    unsafe { four_rows(x, padded, self.values[o..].as_ptr(), width, n, y, width, false) };
+            let groups = scores.chunks_exact_mut(4 * padded).zip(sums.chunks_exact_mut(4));
+            for (rows, sums) in groups.take(count.div_ceil(4)) {
+                for row in rows.chunks_exact_mut(padded) {
+                    row[n..].fill(f32::NEG_INFINITY);
                 }
+                sums.copy_from_slice(&exponentials::<L>(rows, scale));
             }
+            let (x, y) = (scores.as_ptr(), out.as_mut_ptr());
+            let m = Dense { x, xs: padded, w: values.as_ptr(), ws: width, ps: PANEL, y, ys: width, n };
+            unsafe { L::rows(m, count, width / PANEL) };
             for (r, row) in out.chunks_exact_mut(width).enumerate().take(count) {
                 // The softmax's division, left to here, where there are fewer values.
                 let inverse = 1.0 / sums[r];
                 row.iter_mut().for_each(|v| *v *= inverse);
-                put(from + r, row);
+                (self.put)(from + r, row);
             }
         }
     }
 }
 
-/// row = exp((row - its maximum) · scale) -> the sum.
-fn exponentials(row: &mut [f32], scale: f32) -> f32 {
-    let mut top = f32x4_splat(f32::NEG_INFINITY);
-    for v in row.chunks_exact(4) {
-        top = f32x4_max(top, load(v.try_into().unwrap()));
+/// Each of four rows = exp((row - its maximum) · scale) -> their sums. Four at once, because each sum waits for itself.
+#[inline(always)]
+fn exponentials<L: Lanes>(rows: &mut [f32], scale: f32) -> [f32; 4] {
+    let width = rows.len() / 4;
+    assert!(rows.len().is_multiple_of(4 * PANEL));
+    // Loops, not closures: the compiler does not inline a closure's vectors here.
+    let mut tops = [L::splat(f32::NEG_INFINITY); 4];
+    for (row, top) in rows.chunks_exact(width).zip(&mut tops) {
+        for v in row.chunks_exact(L::N) {
+            *top = top.max(unsafe { L::read(v.as_ptr()) });
+        }
+        let mut lanes = [f32::NEG_INFINITY; PANEL];
+        unsafe { top.write(lanes.as_mut_ptr()) };
+        *top = L::splat(lanes.into_iter().fold(f32::NEG_INFINITY, f32::max));
     }
-    let top = f32x4_splat(lanes(top).into_iter().fold(f32::NEG_INFINITY, f32::max));
-    let mut sum = f32x4_splat(0.0);
-    for v in row.chunks_exact_mut(4) {
-        let v: &mut [f32; 4] = v.try_into().unwrap();
-        let e = exp_negative4(f32x4_mul(f32x4_sub(load(v), top), f32x4_splat(scale)));
-        *v = lanes(e);
-        sum = f32x4_add(sum, e);
+    let mut sums = [f32x4_splat(0.0); 4];
+    for i in (0..width).step_by(L::N) {
+        for r in 0..4 {
+            let v = &mut rows[r * width + i..][..L::N];
+            unsafe {
+                let e = exp_negative(L::read(v.as_ptr()).sub(tops[r]).mul(L::splat(scale)));
+                e.write(v.as_mut_ptr());
+                sums[r] = e.added_to(sums[r]);
+            }
+        }
     }
-    lanes(sum).into_iter().sum()
+    sums.map(|sum| lanes(sum).into_iter().sum())
 }
 
 #[cfg(test)]
