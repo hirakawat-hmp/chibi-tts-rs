@@ -121,9 +121,21 @@ impl<F: FnMut(usize, &mut [f32])> Work for Filter<'_, F> {
         // The same every hop, but for the ends.
         let inside = size.next_multiple_of(hop)..frames * hop;
         let steady: Vec<f32> = (inside.start..inside.start + hop).map(weight).collect();
-        for n in 0..source.len() {
+        let mut n = 0;
+        while n < source.len() {
             let i = n + half;
-            sum[n] = sum[i] / if inside.contains(&i) { steady[i % hop] } else { weight(i) };
+            if inside.contains(&i)
+                && inside.contains(&(i + hop - 1))
+                && n + hop <= source.len()
+                && i % hop == 0
+            {
+                sum.copy_within(i..i + hop, n);
+                sum[n..n + hop].iter_mut().zip(&steady).for_each(|(v, w)| *v /= w);
+                n += hop;
+            } else {
+                sum[n] = sum[i] / weight(i);
+                n += 1;
+            }
         }
         sum.truncate(source.len());
         sum
@@ -260,7 +272,7 @@ fn normal(first: usize, count: usize, seed: u32) -> Vec<f32> {
         let state = seed.wrapping_add(0x9E37_79B9).wrapping_add(0x6D2B_79F5u32.wrapping_mul(k + 1));
         let mut z = (state ^ (state >> 15)).wrapping_mul(state | 1);
         z ^= z.wrapping_add((z ^ (z >> 7)).wrapping_mul(z | 61));
-        ((z ^ (z >> 14)) >> 8) as f32 * (1.0 / 16_777_216.0)
+        ((z ^ (z >> 14)) >> 8) as i32 as f32 * (1.0 / 16_777_216.0)
     };
     let two_pi = (2.0 * PI) as f32;
     let mut out = vec![0f32; count.next_multiple_of(2)];

@@ -159,23 +159,33 @@ impl Packed {
     ) {
         let count = self.inputs / (16 * RUNS);
         let per_row = count * BYTES;
+        assert!(out.len() == PANEL * count * 16 * RUNS);
         for o in (0..PANEL).step_by(4) {
             let rows: [&[u8]; 4] =
                 std::array::from_fn(|k| blocks.get((p * PANEL + o + k) * per_row..).unwrap_or(&[]));
+            // The table of a row's last block, which all the blocks share in a matrix of -a, 0 and a.
+            let mut tables = [([0u8; 4], i32x4_splat(0)); 4];
             for b in 0..count {
                 let mut values = [[i32x4_splat(0); 4]; RUNS];
                 for k in 0..4 {
                     // Outputs past the last stay 0.
                     let Some(block) = rows[k].get(BYTES * b..BYTES * (b + 1)) else { continue };
-                    let table = bytes_of::<L>(block, self.scale[p * PANEL + o + k]);
-                    for (values, run) in values.iter_mut().zip(runs(block.try_into().unwrap())) {
-                        values[k] = i8x16_swizzle(table, run);
+                    let block: &[u8; BYTES] = block.try_into().unwrap();
+                    let head = [block[0], block[1], block[2], block[3]];
+                    if b == 0 || tables[k].0 != head {
+                        tables[k] = (head, bytes_of::<L>(head, self.scale[p * PANEL + o + k]));
+                    }
+                    for (values, run) in values.iter_mut().zip(runs(block)) {
+                        values[k] = i8x16_swizzle(tables[k].1, run);
                     }
                 }
                 for (run, four) in values.into_iter().enumerate() {
                     for (g, v) in turned(four).into_iter().enumerate() {
-                        let to = &mut out[((b * RUNS + run) * 4 + g) * 4 * PANEL + 4 * o..][..16];
-                        unsafe { v128_store(to.as_mut_ptr().cast(), v) };
+                        // SAFETY: the length is checked above.
+                        unsafe {
+                            let to = out.as_mut_ptr().add(((b * RUNS + run) * 4 + g) * 4 * PANEL + 4 * o);
+                            v128_store(to.cast(), v);
+                        }
                     }
                 }
             }
@@ -215,6 +225,9 @@ impl Work for Product<'_> {
         let mut unpacked =
             vec![0i8; if matches!(p.w, Bytes::Blocks(_)) { most_panels * PANEL * inputs } else { 0 }];
         let count = outputs.div_ceil(PANEL);
+        let mut shifts = bias.to_vec();
+        shifts.resize(count * PANEL, 0.0);
+        let mut products = [[0; PANEL]; 16];
         let mut first = 0;
         while first < count {
             let panels = if count - first < most_panels { 1 } else { most_panels };
@@ -231,7 +244,6 @@ impl Work for Product<'_> {
             let mut r = 0;
             while r < rows {
                 let size = if rows - r <= 4 { 4 } else { most_rows };
-                let mut products = [[0; PANEL]; 16];
                 L::products(
                     w,
                     &rounded[r * inputs..][..size * inputs],
@@ -244,7 +256,7 @@ impl Work for Product<'_> {
                     let line = &mut y[(r + l) * outputs..][..outputs];
                     for (k, products) in products.iter().enumerate() {
                         let at = (first + k) * PANEL;
-                        p.finish::<L>(products, ranges[r + l], at, bias, &mut line[at..]);
+                        p.finish::<L>(products, ranges[r + l], at, &shifts, &mut line[at..]);
                     }
                 }
                 r += size;
@@ -263,33 +275,27 @@ impl Packed {
         products: &[i32; PANEL],
         (scale, low): (f32, f32),
         at: usize,
-        bias: &[f32],
+        shifts: &[f32],
         y: &mut [f32],
     ) {
-        let (scales, sums) = (&self.scale[at..at + PANEL], &self.sum[at..at + PANEL]);
-        let mut part = [0f32; PANEL];
-        let whole = y.len() >= PANEL;
-        let shifts = if whole {
-            &bias[at..at + PANEL]
-        } else {
-            part[..y.len()].copy_from_slice(&bias[at..at + y.len()]);
-            &part
-        };
-        let mut line = [0f32; PANEL];
-        for v in (0..PANEL).step_by(L::N) {
+        let [scales, sums, shifts] = [&self.scale, &self.sum, shifts].map(|of| of[at..at + PANEL].as_ptr());
+        let of = |v: usize| {
             // SAFETY: each of the arrays has PANEL values.
             unsafe {
-                let s = L::read_ints(products.as_ptr().add(v)).mul(L::splat(scale));
-                let s = s.mul(L::read(scales.as_ptr().add(v)));
-                let s = s.add(L::splat(low).mul(L::read(sums.as_ptr().add(v))));
-                s.add(L::read(shifts.as_ptr().add(v))).write(line.as_mut_ptr().add(v));
+                let s =
+                    L::read_ints(products.as_ptr().add(v)).mul(L::splat(scale)).mul(L::read(scales.add(v)));
+                s.add(L::splat(low).mul(L::read(sums.add(v)))).add(L::read(shifts.add(v)))
             }
+        };
+        let mut part = [0f32; PANEL];
+        let whole = y.len() >= PANEL;
+        let to = if whole { y.as_mut_ptr() } else { part.as_mut_ptr() };
+        for v in (0..PANEL).step_by(L::N) {
+            unsafe { of(v).write(to.add(v)) };
         }
-        if whole {
-            y[..PANEL].copy_from_slice(&line);
-        } else {
+        if !whole {
             let width = y.len();
-            y.copy_from_slice(&line[..width]);
+            y.copy_from_slice(&part[..width]);
         }
     }
 }
@@ -312,11 +318,11 @@ fn three_bits(block: &[u8; 28]) -> [v128; 4] {
     std::array::from_fn(|k| unsafe { v128_load(bytes.as_ptr().add(16 * k).cast()) })
 }
 
-/// The 16 values a block's bits stand for, as `Packed::new` rounds them for an output of this scale.
+/// The 16 values that the bits of a block with this head stand for, as `Packed::new` rounds them for an output of this scale.
 #[inline(always)]
-fn bytes_of<L: Lanes>(block: &[u8], scale: f32) -> v128 {
+fn bytes_of<L: Lanes>(head: [u8; 4], scale: f32) -> v128 {
     const COUNT: [f32; 16] = [0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15.];
-    let (step, low) = (half([block[0], block[1]]), half([block[2], block[3]]));
+    let (step, low) = (half([head[0], head[1]]), half([head[2], head[3]]));
     L::bytes(|k| {
         let n = unsafe { L::read(COUNT[k..k + L::N].as_ptr()) };
         n.mul(L::splat(step)).add(L::splat(low)).div(L::splat(scale)).nearest()
@@ -327,12 +333,15 @@ fn bytes_of<L: Lanes>(block: &[u8], scale: f32) -> v128 {
 #[inline(always)]
 fn round<L: Lanes>(x: &[f32], out: &mut [u8]) -> (f32, f32) {
     assert!(x.len() == out.len() && x.len().is_multiple_of(PANEL));
-    let at = |k: usize| unsafe { L::read(x[k..k + L::N].as_ptr()) };
-    let (mut low, mut high) = (at(0), at(0));
+    let at = |k: usize| unsafe { L::read(x.as_ptr().add(k)) };
+    // Two at a time, because each least and most waits for itself.
+    let (mut low, mut high) = ([at(0); 2], [at(0); 2]);
     for k in (0..x.len()).step_by(L::N) {
-        low = low.min(at(k));
-        high = high.max(at(k));
+        let turn = k / L::N % 2;
+        low[turn] = low[turn].min(at(k));
+        high[turn] = high[turn].max(at(k));
     }
+    let (low, high) = (low[0].min(low[1]), high[0].max(high[1]));
     let (mut lows, mut highs) = ([f32::INFINITY; PANEL], [f32::NEG_INFINITY; PANEL]);
     unsafe {
         low.write(lows.as_mut_ptr());

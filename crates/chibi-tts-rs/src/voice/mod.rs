@@ -23,7 +23,7 @@ use crate::{Error, Utterance};
 const TAPS: usize = 3;
 
 /// Rows the wide layer works on at once.
-const CHUNK: usize = 96;
+const CHUNK: usize = 192;
 
 struct Block {
     norm1: Norm,

@@ -4,6 +4,13 @@ use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_PI, LOG2_E};
 
 use crate::simd::*;
 
+/// A whole number between -2^22 and 2^22 as an integer, in the low 23 bits. `as i32` keeps the loops over this from
+/// becoming SIMD on x86-64, because it treats values out of range apart.
+#[inline(always)]
+fn low_bits(n: f32) -> u32 {
+    (n + 12_582_912.0).to_bits()
+}
+
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
     let x = x.clamp(-87.0, 88.0);
@@ -12,7 +19,7 @@ pub fn exp(x: f32) -> f32 {
     let p = 1.0
         + r * (1.0
             + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_42 + r * (0.008_333_45 + r * 0.001_391_7)))));
-    p * f32::from_bits(((n as i32 + 127) as u32) << 23)
+    p * f32::from_bits((low_bits(n).wrapping_add(127)) << 23)
 }
 
 /// exp(x) for x <= 0.
@@ -51,7 +58,7 @@ pub fn sin_cos(x: f32) -> (f32, f32) {
     let r2 = r * r;
     let s = r + r * r2 * (-1.666_665_5e-1 + r2 * (8.332_161e-3 + r2 * -1.951_529_6e-4));
     let c = 1.0 - 0.5 * r2 + r2 * r2 * (4.166_664_6e-2 + r2 * (-1.388_731_6e-3 + r2 * 2.443_315_7e-5));
-    let quadrant = q as i32;
+    let quadrant = low_bits(q);
     let (sin, cos) = if quadrant & 1 != 0 { (c, s) } else { (s, c) };
     let sin = if quadrant & 2 != 0 { -sin } else { sin };
     let cos = if (quadrant + 1) & 2 != 0 { -cos } else { cos };
