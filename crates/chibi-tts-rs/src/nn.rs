@@ -100,125 +100,207 @@ pub fn argmax(row: &[f32]) -> usize {
     best
 }
 
-const QUERIES: usize = 32;
+/// Rows of `width · heads` values, `stride` apart.
+#[derive(Clone, Copy)]
+pub struct Rows<'a> {
+    pub x: &'a [f32],
+    pub stride: usize,
+}
 
-/// The keys and values of one attention head, the keys turned sixteen a panel.
-pub struct Memory {
-    /// [rows / 16 rounded up][width][16]
-    keys: Vec<f32>,
-    /// [rows][width]
-    values: Vec<f32>,
-    rows: usize,
+impl Rows<'_> {
+    fn count(&self) -> usize {
+        self.x.len().div_ceil(self.stride)
+    }
+}
+
+/// The rotary embedding's angles, each [width / 2][rows rounded up to PANEL].
+pub struct Turns {
+    pub cos: Vec<f32>,
+    pub sin: Vec<f32>,
+}
+
+/// Keys that a pass takes at once, so that a tile's share of them stays in the first-level cache.
+const KEYS: usize = 48;
+
+/// The same for the values, a multiple of the four sums of the softmax.
+const VALUES: usize = 96;
+
+/// softmax(q · kᵀ / √width) · v for each of `heads` heads of `d` values together -> [queries, d]. `turns` rotates the
+/// queries and keys, which then have as many rows. The width of a head is a multiple of 16.
+///
+/// The queries go in the lanes of vectors, so that the softmax's maximum, exponentials and sum need nothing across lanes.
+pub fn attention(q: Rows, k: Rows, v: Rows, turns: Option<&Turns>, d: usize, heads: usize) -> Vec<f32> {
+    widest(Attention { q, k, v, turns, d, width: d / heads })
+}
+
+struct Attention<'a> {
+    q: Rows<'a>,
+    k: Rows<'a>,
+    v: Rows<'a>,
+    turns: Option<&'a Turns>,
+    d: usize,
     width: usize,
 }
 
-impl Memory {
-    /// The width is a multiple of 16.
-    pub fn new(rows: usize, width: usize) -> Self {
-        assert!(rows > 0 && width.is_multiple_of(PANEL));
-        Memory {
-            keys: vec![0.0; rows.next_multiple_of(PANEL) * width],
-            values: vec![0.0; rows * width],
-            rows,
-            width,
-        }
-    }
-
-    pub fn set(&mut self, row: usize, key: &[f32], value: &[f32]) {
-        let panel = &mut self.keys[row / PANEL * PANEL * self.width..][..PANEL * self.width];
-        for (line, k) in panel.chunks_exact_mut(PANEL).zip(key) {
-            line[row % PANEL] = *k;
-        }
-        self.values[row * self.width..(row + 1) * self.width].copy_from_slice(value);
-    }
-
-    /// softmax(q · kᵀ / √width) · v, given to `put` a row at a time. `queries` is [rows rounded up to 4][width].
-    pub fn attend(&self, queries: &[f32], rows: usize, put: impl FnMut(usize, &[f32])) {
-        assert!(queries.len() >= rows.next_multiple_of(4) * self.width);
-        widest(Attention { memory: self, queries, rows, put });
-    }
+/// What the groups of queries of a head share, and their buffers.
+struct Room {
+    /// [groups of KEYS][width][KEYS]
+    keys: Vec<Line>,
+    /// [keys][width]
+    values: Vec<Line>,
+    /// [width][lanes]
+    queries: Vec<Line>,
+    /// [keys][lanes]
+    scores: Vec<Line>,
+    /// [width][lanes]
+    out: Vec<Line>,
 }
 
-struct Attention<'a, F> {
-    memory: &'a Memory,
-    queries: &'a [f32],
-    rows: usize,
-    put: F,
+/// Sixteen values where a vector of any width is aligned.
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct Line(#[allow(dead_code)] [f32; 16]);
+
+fn lines(values: usize) -> Vec<Line> {
+    vec![Line([0.0; 16]); values.div_ceil(16)]
 }
 
-impl<F: FnMut(usize, &[f32])> Work for Attention<'_, F> {
-    type Out = ();
+fn flat(x: &mut [Line]) -> &mut [f32] {
+    // SAFETY: a Line is its 16 values, without padding.
+    unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast(), 16 * x.len()) }
+}
+
+impl Work for Attention<'_> {
+    type Out = Vec<f32>;
     #[inline(always)]
-    fn with<L: Lanes>(mut self) {
-        let Memory { keys, values, rows: n, width } = self.memory;
-        let (n, width) = (*n, *width);
-        let padded = n.next_multiple_of(PANEL);
-        let scale = 1.0 / (width as f32).sqrt();
-        let mut scores = vec![0f32; QUERIES * padded];
-        let mut out = vec![0f32; QUERIES * width];
-        for from in (0..self.rows).step_by(QUERIES) {
-            let count = QUERIES.min(self.rows - from);
-            let x = self.queries[from * width..(from + count.next_multiple_of(4)) * width].as_ptr();
-            let y = scores.as_mut_ptr();
-            let m = Dense {
-                x,
-                xs: width,
-                w: keys.as_ptr(),
-                ws: PANEL,
-                ps: PANEL * width,
-                y,
-                ys: padded,
-                n: width,
-            };
-            unsafe { L::rows(m, count, padded / PANEL) };
-            let mut sums = [0f32; QUERIES];
-            let groups = scores.chunks_exact_mut(4 * padded).zip(sums.chunks_exact_mut(4));
-            for (rows, sums) in groups.take(count.div_ceil(4)) {
-                for row in rows.chunks_exact_mut(padded) {
-                    row[n..].fill(f32::NEG_INFINITY);
+    fn with<L: Lanes>(self) -> Vec<f32> {
+        let (n, m, width) = (self.q.count(), self.k.count(), self.width);
+        assert!(width.is_multiple_of(PANEL) && self.d.is_multiple_of(width) && self.v.count() == m);
+        let mut out = vec![0f32; n * self.d];
+        let most = 3 * L::N;
+        let mut room = Room {
+            keys: lines(m.next_multiple_of(KEYS) * width),
+            values: lines(m * width),
+            queries: lines(most * width),
+            scores: lines(most * m),
+            out: lines(most * width),
+        };
+        for h in (0..self.d).step_by(width) {
+            for (group, keys) in flat(&mut room.keys).chunks_exact_mut(KEYS * width).enumerate() {
+                for r in (0..KEYS.min(m - group * KEYS)).step_by(L::N) {
+                    self.columns::<L>(self.k, h, group * KEYS + r, &mut keys[r..], KEYS);
                 }
-                sums.copy_from_slice(&exponentials::<L>(rows, scale));
             }
-            let (x, y) = (scores.as_ptr(), out.as_mut_ptr());
-            let m = Dense { x, xs: padded, w: values.as_ptr(), ws: width, ps: PANEL, y, ys: width, n };
-            unsafe { L::rows(m, count, width / PANEL) };
-            for (r, row) in out.chunks_exact_mut(width).enumerate().take(count) {
-                // The softmax's division, left to here, where there are fewer values.
-                let inverse = 1.0 / sums[r];
-                row.iter_mut().for_each(|v| *v *= inverse);
-                (self.put)(from + r, row);
+            for (to, from) in
+                flat(&mut room.values).chunks_exact_mut(width).zip(self.v.x.chunks(self.v.stride))
+            {
+                to.copy_from_slice(&from[h..h + width]);
+            }
+            for from in (0..n).step_by(most) {
+                match (n - from).div_ceil(L::N) {
+                    1 => self.group::<L, 1>(&mut room, h, from, &mut out),
+                    2 => self.group::<L, 2>(&mut room, h, from, &mut out),
+                    _ => self.group::<L, 3>(&mut room, h, from, &mut out),
+                }
             }
         }
+        out
     }
 }
 
-/// Each of four rows = exp((row - its maximum) · scale) -> their sums. Four at once, because each sum waits for itself.
-#[inline(always)]
-fn exponentials<L: Lanes>(rows: &mut [f32], scale: f32) -> [f32; 4] {
-    let width = rows.len() / 4;
-    assert!(rows.len().is_multiple_of(4 * PANEL));
-    // Loops, not closures: the compiler does not inline a closure's vectors here.
-    let mut tops = [L::splat(f32::NEG_INFINITY); 4];
-    for (row, top) in rows.chunks_exact(width).zip(&mut tops) {
-        for v in row.chunks_exact(L::N) {
-            *top = top.max(unsafe { L::read(v.as_ptr()) });
+impl Attention<'_> {
+    /// Head h of L::N rows from `first`, turned: value i of them all at to[i · stride]. Past the last row, it is repeated.
+    #[inline(always)]
+    fn columns<L: Lanes>(&self, of: Rows, h: usize, first: usize, to: &mut [f32], stride: usize) {
+        let last = of.count() - 1;
+        for i in (0..self.width).step_by(L::N) {
+            let mut square = [L::splat(0.0); PANEL];
+            for (r, row) in square.iter_mut().enumerate().take(L::N) {
+                *row = unsafe { L::read(of.x[(first + r).min(last) * of.stride + h + i..][..L::N].as_ptr()) };
+            }
+            L::turn(&mut square);
+            for (j, column) in square.iter().enumerate().take(L::N) {
+                unsafe { column.write(to[(i + j) * stride..][..L::N].as_mut_ptr()) };
+            }
         }
-        let mut lanes = [f32::NEG_INFINITY; PANEL];
-        unsafe { top.write(lanes.as_mut_ptr()) };
-        *top = L::splat(lanes.into_iter().fold(f32::NEG_INFINITY, f32::max));
-    }
-    let mut sums = [f32x4_splat(0.0); 4];
-    for i in (0..width).step_by(L::N) {
-        for r in 0..4 {
-            let v = &mut rows[r * width + i..][..L::N];
+        let Some(turns) = self.turns else { return };
+        let padded = turns.cos.len() / (self.width / 2);
+        for (i, pair) in to.chunks_mut(2 * stride).enumerate().take(self.width / 2) {
+            let (a, b) = pair.split_at_mut(stride);
+            let (a, b) = (&mut a[..L::N], &mut b[..L::N]);
+            let at = |of: &[f32]| unsafe { L::read(of[i * padded + first..][..L::N].as_ptr()) };
+            let (cos, sin) = (at(&turns.cos), at(&turns.sin));
             unsafe {
-                let e = exp_negative(L::read(v.as_ptr()).sub(tops[r]).mul(L::splat(scale)));
-                e.write(v.as_mut_ptr());
-                sums[r] = e.added_to(sums[r]);
+                let (x, y) = (L::read(a.as_ptr()), L::read(b.as_ptr()));
+                x.mul(cos).sub(y.mul(sin)).write(a.as_mut_ptr());
+                x.mul(sin).add(y.mul(cos)).write(b.as_mut_ptr());
             }
         }
     }
-    sums.map(|sum| lanes(sum).into_iter().sum())
+
+    /// Head h of the queries from `from`, V vectors of them, into the rows of `to`.
+    #[inline(always)]
+    fn group<L: Lanes, const V: usize>(&self, room: &mut Room, h: usize, from: usize, to: &mut [f32]) {
+        let (n, m, width, lanes) = (self.q.count(), self.k.count(), self.width, V * L::N);
+        let queries = &mut flat(&mut room.queries)[..lanes * width];
+        for v in 0..V {
+            self.columns::<L>(self.q, h, from + v * L::N, &mut queries[v * L::N..], lanes);
+        }
+        let mut tops = [L::splat(f32::NEG_INFINITY); V];
+        let scores = &mut flat(&mut room.scores)[..lanes * m];
+        for (scores, keys) in
+            scores.chunks_mut(KEYS * lanes).zip(flat(&mut room.keys).chunks_exact(KEYS * width))
+        {
+            let (x, w, y) = (keys.as_ptr(), queries.as_ptr(), scores.as_mut_ptr());
+            // SAFETY: the slices have the lengths of these shapes.
+            unsafe {
+                let of = Dense { x, xs: 1, xn: KEYS, w, ws: lanes, y, ys: lanes, n: width };
+                tiles::<L, V>(of, scores.len() / lanes, Some(&mut tops));
+            }
+        }
+        let out = &mut flat(&mut room.out)[..lanes * width];
+        out.fill(0.0);
+        let scale = L::splat(1.0 / (width as f32).sqrt());
+        // Four sums, of every fourth key each.
+        let mut sums = [[L::splat(0.0); V]; 4];
+        let values = flat(&mut room.values)[..m * width].chunks(VALUES * width);
+        for (weights, values) in scores.chunks_mut(VALUES * lanes).zip(values) {
+            for (t, line) in weights.chunks_exact_mut(lanes).enumerate() {
+                let sums = &mut sums[t % 4];
+                for v in 0..V {
+                    let at = &mut line[v * L::N..][..L::N];
+                    unsafe {
+                        let e = exp_negative(L::read(at.as_ptr()).sub(tops[v]).mul(scale));
+                        e.write(at.as_mut_ptr());
+                        sums[v] = sums[v].add(e);
+                    }
+                }
+            }
+            let (x, w, y) = (values.as_ptr(), weights.as_ptr(), out.as_mut_ptr());
+            // SAFETY: as above.
+            unsafe {
+                let of = Dense { x, xs: 1, xn: width, w, ws: lanes, y, ys: lanes, n: weights.len() / lanes };
+                tiles::<L, V>(of, width, None);
+            }
+        }
+        for v in 0..V {
+            let sum = sums[0][v].add(sums[1][v]).add(sums[2][v]).add(sums[3][v]);
+            // The softmax's division, left to here, where there are fewer values.
+            let inverse = L::splat(1.0).div(sum);
+            let first = from + v * L::N;
+            for i in (0..width).step_by(L::N) {
+                let mut square = [inverse; PANEL];
+                for (j, column) in square.iter_mut().enumerate().take(L::N) {
+                    let of = &out[(i + j) * lanes + v * L::N..][..L::N];
+                    *column = unsafe { L::read(of.as_ptr()) }.mul(inverse);
+                }
+                L::turn(&mut square);
+                for (r, row) in square.iter().enumerate().take(L::N.min(n.saturating_sub(first))) {
+                    unsafe { row.write(to[(first + r) * self.d + h + i..][..L::N].as_mut_ptr()) };
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -228,26 +310,45 @@ mod tests {
     #[test]
     fn attention_is_the_softmax_of_the_products() {
         let wave = |n: usize, k: f32| (0..n).map(|i| (i as f32 * k).sin()).collect::<Vec<f32>>();
-        for (rows, n) in [(1, 1), (3, 5), (37, 18), (64, 33)] {
-            let width = 32;
-            let (mut q, k, v) = (wave(rows * width, 0.7), wave(n * width, 1.3), wave(n * width, 2.9));
-            q.resize(rows.next_multiple_of(4) * width, 0.0);
-            let mut memory = Memory::new(n, width);
-            for j in 0..n {
-                memory.set(j, &k[j * width..(j + 1) * width], &v[j * width..(j + 1) * width]);
-            }
-            let mut seen = 0;
-            memory.attend(&q, rows, |r, got| {
-                let score = |j: usize| (0..width).map(|c| q[r * width + c] * k[j * width + c]).sum::<f32>();
+        for (rows, n) in [(1, 1), (3, 5), (37, 18), (64, 33), (50, 145)] {
+            let (width, d) = (32, 64);
+            let (q, k, v) = (wave(rows * d, 0.7), wave(n * d, 1.3), wave(n * d, 2.9));
+            let of = |x| Rows { x, stride: d };
+            let got = attention(of(&q), of(&k), of(&v), None, d, 2);
+            assert_eq!(got.len(), rows * d);
+            for (at, got) in got.iter().enumerate() {
+                let (r, h, c) = (at / d, at % d / width * width, at % width);
+                let score = |j: usize| (0..width).map(|c| q[r * d + h + c] * k[j * d + h + c]).sum::<f32>();
                 let e: Vec<f32> = (0..n).map(|j| (score(j) / (width as f32).sqrt()).exp()).collect();
                 let total: f32 = e.iter().sum();
-                for (c, got) in got.iter().enumerate() {
-                    let want: f32 = (0..n).map(|j| e[j] / total * v[j * width + c]).sum();
-                    assert!((got - want).abs() < 1e-5, "{rows}x{n}: {got} against {want}");
-                }
-                seen += 1;
-            });
-            assert_eq!(seen, rows);
+                let want: f32 = (0..n).map(|j| e[j] / total * v[j * d + h + c]).sum();
+                assert!((got - want).abs() < 1e-5, "{rows}x{n}: {got} against {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn turns_rotate_the_queries_and_keys() {
+        let (rows, d) = (37, 16);
+        let x: Vec<f32> = (0..rows * 3 * d).map(|i| (i as f32 * 0.7).sin()).collect();
+        let angle = |t: usize, i: usize| t as f32 * 0.1 / (i + 1) as f32;
+        let table = |of: fn(f32) -> f32| {
+            (0..d / 2).flat_map(|i| (0..48).map(move |t| of(angle(t, i)))).collect::<Vec<f32>>()
+        };
+        let turns = Turns { cos: table(f32::cos), sin: table(f32::sin) };
+        let mut turned = x.clone();
+        for (t, row) in turned.chunks_exact_mut(3 * d).enumerate() {
+            for (i, pair) in row[..2 * d].chunks_exact_mut(2).enumerate() {
+                let (sin, cos) = angle(t, i % (d / 2)).sin_cos();
+                (pair[0], pair[1]) = (pair[0] * cos - pair[1] * sin, pair[0] * sin + pair[1] * cos);
+            }
+        }
+        let of = |x: &[f32], turns| {
+            let at = |k: usize| Rows { x: &x[k * d..], stride: 3 * d };
+            attention(at(0), at(1), at(2), turns, d, 1)
+        };
+        for (got, want) in of(&x, Some(&turns)).iter().zip(of(&turned, None)) {
+            assert!((got - want).abs() < 1e-5, "{got} against {want}");
         }
     }
 

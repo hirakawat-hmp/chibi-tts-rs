@@ -3,7 +3,7 @@
 use core::arch::x86_64::*;
 use core::mem::transmute;
 
-use super::{Dense, Lanes, PANEL, Products, Work, by_four, product};
+use super::{Dense, Lanes, PANEL, Products, Work, product};
 
 pub type v128 = __m128;
 
@@ -138,6 +138,7 @@ macro_rules! lanes {
 
 impl Lanes for __m256 {
     const N: usize = 8;
+    const SUMS: usize = 12;
     lanes! {
         add(b) = _mm256_add_ps;
         sub(b) = _mm256_sub_ps;
@@ -148,9 +149,9 @@ impl Lanes for __m256 {
         madd(b, c) = _mm256_fmadd_ps;
         abs() = |a| _mm256_andnot_ps(_mm256_set1_ps(-0.0), a);
         nearest() = |a| _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(a);
-        power() = |a| {
-            let n = _mm256_add_epi32(_mm256_cvttps_epi32(a), _mm256_set1_epi32(127));
-            _mm256_castsi256_ps(_mm256_slli_epi32::<23>(n))
+        scaled(n) = |a, n| {
+            let n = _mm256_slli_epi32::<23>(_mm256_cvttps_epi32(n));
+            _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(a), n))
         };
     }
     #[inline(always)]
@@ -166,12 +167,28 @@ impl Lanes for __m256 {
         unsafe { _mm256_set1_ps(a) }
     }
     #[inline(always)]
-    unsafe fn read_ints(from: *const i32) -> Self {
-        unsafe { _mm256_cvtepi32_ps(_mm256_loadu_si256(from.cast())) }
+    fn turn(s: &mut [Self; PANEL]) {
+        unsafe {
+            for i in [0, 2, 4, 6] {
+                (s[i], s[i + 1]) = (_mm256_unpacklo_ps(s[i], s[i + 1]), _mm256_unpackhi_ps(s[i], s[i + 1]));
+            }
+            for i in [0, 4] {
+                let [a, b, c, d] = [s[i], s[i + 1], s[i + 2], s[i + 3]];
+                s[i] = _mm256_shuffle_ps::<0x44>(a, c);
+                s[i + 1] = _mm256_shuffle_ps::<0xEE>(a, c);
+                s[i + 2] = _mm256_shuffle_ps::<0x44>(b, d);
+                s[i + 3] = _mm256_shuffle_ps::<0xEE>(b, d);
+            }
+            for i in 0..4 {
+                let (a, b) = (s[i], s[i + 4]);
+                s[i] = _mm256_permute2f128_ps::<0x20>(a, b);
+                s[i + 4] = _mm256_permute2f128_ps::<0x31>(a, b);
+            }
+        }
     }
     #[inline(always)]
-    fn added_to(self, sum: v128) -> v128 {
-        unsafe { _mm_add_ps(_mm_add_ps(sum, _mm256_castps256_ps128(self)), _mm256_extractf128_ps::<1>(self)) }
+    unsafe fn read_ints(from: *const i32) -> Self {
+        unsafe { _mm256_cvtepi32_ps(_mm256_loadu_si256(from.cast())) }
     }
     #[inline(always)]
     fn bytes(part: impl Fn(usize) -> Self) -> v128 {
@@ -212,11 +229,7 @@ impl Lanes for __m256 {
     }
     #[inline(always)]
     unsafe fn four_rows(m: Dense) {
-        unsafe { product::<Self, 4, 2>(m, true) }
-    }
-    #[inline(always)]
-    unsafe fn rows(m: Dense, rows: usize, panels: usize) {
-        unsafe { by_four::<Self, 2>(m, rows, panels) }
+        unsafe { product::<Self, 4, 2>(m, None) }
     }
 }
 
@@ -224,6 +237,7 @@ impl Lanes for __m256 {
 /// of these a cycle.
 impl Lanes for __m512 {
     const N: usize = 16;
+    const SUMS: usize = 24;
     lanes! {
         add(b) = _mm512_add_ps;
         sub(b) = _mm512_sub_ps;
@@ -234,10 +248,7 @@ impl Lanes for __m512 {
         madd(b, c) = _mm512_fmadd_ps;
         abs() = _mm512_abs_ps;
         nearest() = |a| _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(a);
-        power() = |a| {
-            let n = _mm512_add_epi32(_mm512_cvttps_epi32(a), _mm512_set1_epi32(127));
-            _mm512_castsi512_ps(_mm512_slli_epi32::<23>(n))
-        };
+        scaled(n) = _mm512_scalef_ps;
     }
     #[inline(always)]
     unsafe fn read(from: *const f32) -> Self {
@@ -252,17 +263,32 @@ impl Lanes for __m512 {
         unsafe { _mm512_set1_ps(a) }
     }
     #[inline(always)]
-    unsafe fn read_ints(from: *const i32) -> Self {
-        unsafe { _mm512_cvtepi32_ps(_mm512_loadu_si512(from.cast())) }
+    fn turn(s: &mut [Self; PANEL]) {
+        unsafe {
+            for i in (0..16).step_by(2) {
+                (s[i], s[i + 1]) = (_mm512_unpacklo_ps(s[i], s[i + 1]), _mm512_unpackhi_ps(s[i], s[i + 1]));
+            }
+            for i in (0..16).step_by(4) {
+                let [a, b, c, d] = [s[i], s[i + 1], s[i + 2], s[i + 3]];
+                s[i] = _mm512_shuffle_ps::<0x44>(a, c);
+                s[i + 1] = _mm512_shuffle_ps::<0xEE>(a, c);
+                s[i + 2] = _mm512_shuffle_ps::<0x44>(b, d);
+                s[i + 3] = _mm512_shuffle_ps::<0xEE>(b, d);
+            }
+            for i in 0..4 {
+                let [a, b, c, d] = [s[i], s[i + 4], s[i + 8], s[i + 12]];
+                let (ab, cd) = (_mm512_shuffle_f32x4::<0x88>(a, b), _mm512_shuffle_f32x4::<0x88>(c, d));
+                let (ef, gh) = (_mm512_shuffle_f32x4::<0xDD>(a, b), _mm512_shuffle_f32x4::<0xDD>(c, d));
+                s[i] = _mm512_shuffle_f32x4::<0x88>(ab, cd);
+                s[i + 4] = _mm512_shuffle_f32x4::<0x88>(ef, gh);
+                s[i + 8] = _mm512_shuffle_f32x4::<0xDD>(ab, cd);
+                s[i + 12] = _mm512_shuffle_f32x4::<0xDD>(ef, gh);
+            }
+        }
     }
     #[inline(always)]
-    fn added_to(self, sum: v128) -> v128 {
-        unsafe {
-            let sum = _mm_add_ps(sum, _mm512_castps512_ps128(self));
-            let sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<1>(self));
-            let sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<2>(self));
-            _mm_add_ps(sum, _mm512_extractf32x4_ps::<3>(self))
-        }
+    unsafe fn read_ints(from: *const i32) -> Self {
+        unsafe { _mm512_cvtepi32_ps(_mm512_loadu_si512(from.cast())) }
     }
     #[inline(always)]
     fn bytes(part: impl Fn(usize) -> Self) -> v128 {
@@ -302,33 +328,7 @@ impl Lanes for __m512 {
     }
     #[inline(always)]
     unsafe fn four_rows(m: Dense) {
-        unsafe { product::<Self, 4, 1>(m, true) }
-    }
-    #[inline(always)]
-    unsafe fn rows(m: Dense, rows: usize, panels: usize) {
-        let mut p = 0;
-        while p < panels {
-            // Threes, and twos where the rest is two or four.
-            let count = match panels - p {
-                1 => 1,
-                2 | 4 => 2,
-                _ => 3,
-            };
-            for r in (0..rows).step_by(8) {
-                unsafe {
-                    let m = m.from(r, p);
-                    match (rows - r > 4, count) {
-                        (true, 3) => product::<Self, 8, 3>(m, false),
-                        (true, 2) => product::<Self, 8, 2>(m, false),
-                        (true, _) => product::<Self, 8, 1>(m, false),
-                        (false, 3) => product::<Self, 4, 3>(m, false),
-                        (false, 2) => product::<Self, 4, 2>(m, false),
-                        (false, _) => product::<Self, 4, 1>(m, false),
-                    }
-                }
-            }
-            p += count;
-        }
+        unsafe { product::<Self, 4, 1>(m, None) }
     }
 }
 

@@ -14,8 +14,8 @@ use self::signal::{PhaseRows, edge_gain, filter, gaussian, pulse_train};
 use crate::gguf::Gguf;
 use crate::load::Loader;
 use crate::matrix::{Linear, Precision, accumulate, by_inputs};
-use crate::nn::{Memory, Norm, add, gelu};
-use crate::simd::{Lanes, Work, widest};
+use crate::nn::{Norm, Rows, Turns, add, attention, gelu};
+use crate::simd::{Lanes, PANEL, Work, widest};
 use crate::weights::Weights;
 use crate::{Error, Utterance};
 
@@ -124,24 +124,12 @@ impl Model {
         })
     }
 
-    fn attention(&self, x: Vec<f32>, rows: usize, block: &Block, table: &[(f32, f32)]) -> Vec<f32> {
+    fn attention(&self, x: Vec<f32>, rows: usize, block: &Block, turns: &Turns) -> Vec<f32> {
         let d = self.config.channels;
-        let width = d / self.config.heads;
         let qkv = block.qkv.apply(&x, rows);
         drop(x);
-        let mut mixed = vec![0f32; rows * d];
-        let mut q = vec![0f32; rows.next_multiple_of(4) * width];
-        let mut key = vec![0f32; width];
-        let mut memory = Memory::new(rows, width);
-        for h in (0..d).step_by(width) {
-            for (t, line) in qkv.chunks_exact(3 * d).enumerate() {
-                let angles = &table[t * width / 2..(t + 1) * width / 2];
-                rotate(&line[h..h + width], angles, &mut q[t * width..(t + 1) * width]);
-                rotate(&line[d + h..d + h + width], angles, &mut key);
-                memory.set(t, &key, &line[2 * d + h..2 * d + h + width]);
-            }
-            memory.attend(&q, rows, |t, row| mixed[t * d + h..t * d + h + width].copy_from_slice(row));
-        }
+        let of = |k: usize| Rows { x: &qkv[k * d..], stride: 3 * d };
+        let mixed = attention(of(0), of(1), of(2), Some(turns), d, self.config.heads);
         drop(qkv);
         block.out.apply(&mixed, rows)
     }
@@ -153,13 +141,16 @@ impl Model {
         let inverse: Vec<f32> =
             (0..width / 2).map(|i| 1.0 / 10000f32.powf((2 * i) as f32 / width as f32)).collect();
         let angles = |of: fn(f32) -> f32| {
-            let of_row = |t: usize| inverse.iter().map(move |inv| of(t as f32 * inv));
-            (0..rows).flat_map(of_row).collect::<Vec<f32>>()
+            let of_column = |inv: &f32| {
+                let inv = *inv;
+                (0..rows.next_multiple_of(PANEL)).map(move |t| of(t as f32 * inv))
+            };
+            inverse.iter().flat_map(of_column).collect::<Vec<f32>>()
         };
         // One after the other: taken together, the two can differ in the last bit from build to build.
-        let table: Vec<(f32, f32)> = angles(f32::cos).into_iter().zip(angles(f32::sin)).collect();
+        let turns = Turns { cos: angles(f32::cos), sin: angles(f32::sin) };
         for block in &stack.blocks {
-            let y = self.attention(block.norm1.of(&x), rows, block, &table);
+            let y = self.attention(block.norm1.of(&x), rows, block, &turns);
             add(&mut x, &y);
             let near = depthwise(&block.norm2.of(&x), &block.depthwise.0, &block.depthwise.1);
             for (x, near) in x.chunks_mut(CHUNK * d).zip(near.chunks(CHUNK * d)) {
@@ -303,14 +294,6 @@ impl Model {
         let white = gaussian(0, frames * c.hop, SEED);
         add(&mut audio, &filter(&white, &self.noise_fft, c.noise_hop, steps * frames + 3, breath, None));
         audio
-    }
-}
-
-/// Each pair of x turned by its angle, given as cosine and sine.
-fn rotate(x: &[f32], angles: &[(f32, f32)], out: &mut [f32]) {
-    for ((out, x), (cos, sin)) in out.chunks_exact_mut(2).zip(x.chunks_exact(2)).zip(angles) {
-        out[0] = x[0] * cos - x[1] * sin;
-        out[1] = x[0] * sin + x[1] * cos;
     }
 }
 
