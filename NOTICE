@@ -12,3 +12,8 @@ crates/chibi-tts-rs/src/lexibit.rs is derived from its bridge.mjs, under the sam
 No model is part of this repository. scripts/fetch-models.sh and web/ download them from their
 publishers: chibi-tts and chibi-yomi (Apache License 2.0), and the weights and dictionary of
 LexiBit-Yomi (CC BY-SA 4.0).
+
+training-proto/ reimplements parts of the training code of chibi-tts
+(https://github.com/simulacra-inc/chibi-tts, commit 3434ee5), licensed under the Apache License 2.0:
+the discriminators and their losses of losses.py and the transformer block of model.py.
+training-proto/py/ref.py holds copies of those definitions, with dropout removed from the block.
