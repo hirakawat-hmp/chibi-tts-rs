@@ -32,7 +32,7 @@ pub fn exp_negative<L: Lanes>(x: L) -> L {
     for c in [0.041_666_42, 0.166_666_67, 0.5, 1.0, 1.0] {
         p = p.madd(r, L::splat(c));
     }
-    p.mul(n.power())
+    p.scaled(n)
 }
 
 /// The erf form, as PyTorch's F.gelu: max(x, 0) - |x|/2 · erfc(|x|/√2), with erfc by Abramowitz and Stegun 7.1.26.

@@ -18,7 +18,7 @@ use crate::Error;
 use crate::gguf::Gguf;
 use crate::load::Loader;
 use crate::matrix::{Linear, Precision};
-use crate::nn::{Memory, Norm, add, argmax};
+use crate::nn::{Norm, Rows, add, argmax, attention};
 use crate::weights::Weights;
 
 const ARCH: &str = "chibi-yomi";
@@ -48,36 +48,21 @@ struct CrossAttention {
     heads: usize,
 }
 
-/// `queries` is [n, stride], the keys and then the values in [m, kv_stride]; each starts its row with the d values it is of.
-fn attend(q: &[f32], q_stride: usize, kv: &[f32], kv_stride: usize, d: usize, heads: usize) -> Vec<f32> {
-    let (n, m, width) = (q.len().div_ceil(q_stride), kv.len().div_ceil(kv_stride), d / heads);
-    let mut out = vec![0f32; n * d];
-    let mut queries = vec![0f32; n.next_multiple_of(4) * width];
-    let mut memory = Memory::new(m, width);
-    for h in (0..d).step_by(width) {
-        for (line, q) in queries.chunks_exact_mut(width).zip(q.chunks(q_stride)) {
-            line.copy_from_slice(&q[h..h + width]);
-        }
-        for (j, kv) in kv.chunks(kv_stride).enumerate() {
-            memory.set(j, &kv[h..h + width], &kv[d + h..d + h + width]);
-        }
-        memory.attend(&queries, n, |i, row| out[i * d + h..i * d + h + width].copy_from_slice(row));
-    }
-    out
-}
-
 impl SelfAttention {
     fn apply(&self, x: &[f32], n: usize) -> Vec<f32> {
         let d = self.out.outputs;
         let qkv = self.qkv.apply(x, n);
-        self.out.apply(&attend(&qkv, 3 * d, &qkv[d..], 3 * d, d, self.heads), n)
+        let of = |k: usize| Rows { x: &qkv[k * d..], stride: 3 * d };
+        self.out.apply(&attention(of(0), of(1), of(2), None, d, self.heads), n)
     }
 }
 
 impl CrossAttention {
     fn apply(&self, x: &[f32], n: usize, memory: &[f32], m: usize) -> Vec<f32> {
         let d = self.out.outputs;
-        self.out.apply(&attend(&self.q.apply(x, n), d, &self.kv.apply(memory, m), 2 * d, d, self.heads), n)
+        let (q, kv) = (self.q.apply(x, n), self.kv.apply(memory, m));
+        let of = |k: usize| Rows { x: &kv[k * d..], stride: 2 * d };
+        self.out.apply(&attention(Rows { x: &q, stride: d }, of(0), of(1), None, d, self.heads), n)
     }
 }
 

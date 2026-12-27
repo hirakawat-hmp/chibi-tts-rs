@@ -385,7 +385,7 @@ impl Work for Accumulate<'_> {
                 if width == PANEL && rows - r >= 4 {
                     let (x, w) = (x[r * inputs..].as_ptr(), w[o..].as_ptr());
                     let y = y[r * outputs + o..].as_mut_ptr();
-                    let m = Dense { x, xs: inputs, w, ws: outputs, ps: PANEL, y, ys: outputs, n: inputs };
+                    let m = Dense { x, xs: inputs, xn: 1, w, ws: outputs, y, ys: outputs, n: inputs };
                     // SAFETY: the lengths are checked above.
                     unsafe { L::four_rows(m) };
                     continue;
